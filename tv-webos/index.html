@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sauron NVR - LG webOS TV</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3CradialGradient id='e' cx='50%25' cy='50%25' r='50%25'%3E%3Cstop offset='0%25' stop-color='%23fef08a'/%3E%3Cstop offset='38%25' stop-color='%23f59e0b'/%3E%3Cstop offset='72%25' stop-color='%23ea580c'/%3E%3Cstop offset='100%25' stop-color='%23991b1b'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='7' fill='%23000000'/%3E%3Cpath d='M3 16C7 9.5 11.5 7 16 7C20.5 7 25 9.5 29 16C25 22.5 20.5 25 16 25C11.5 25 7 22.5 3 16Z' fill='url(%23e)'/%3E%3Cpath d='M16 9.2C17.4 12.2 17.4 19.8 16 22.8C14.6 19.8 14.6 12.2 16 9.2Z' fill='%23050507' stroke='%23fef08a' stroke-width='0.7'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./tv-styles.css" />
+</head>
+<body>
+  <main class="tv-canvas bar-hidden" id="tvScreen" tabindex="0" role="application" aria-label="Sauron for LG webOS TV">
+    <section class="video-stage grid-16" id="videoStage" aria-label="Camera Video Feed"></section>
+    <nav id="soloNav" class="solo-nav hidden" aria-label="Switch camera">
+      <button class="solo-arrow prev" type="button" data-action="cycle-camera" data-dir="-1" aria-label="Previous camera" tabindex="-1"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M20 6 10 16 20 26"/></svg></button>
+      <button class="solo-arrow next" type="button" data-action="cycle-camera" data-dir="1" aria-label="Next camera" tabindex="-1"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M12 6 22 16 12 26"/></svg></button>
+    </nav>
+    <section id="soloWarnings" class="solo-warnings hidden" aria-label="Live camera controls">
+      <button id="soloSpeaker" class="hidden" data-action="toggle-audio" tabindex="-1" aria-label="Mute audio"></button>
+      <button id="soloLight" data-action="solo-light" tabindex="-1" aria-label="Light" title="Light"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M12 22c0-5-5-5-5-11a9 9 0 1 1 18 0c0 6-5 6-5 11zM12 26h8M14 30h4"/></svg></button>
+      <button id="soloSiren" data-action="solo-siren" tabindex="-1" aria-label="Siren" title="Siren"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M7 23v-6a9 9 0 0 1 18 0v6M4 23h24v5H4zM16 2v2M4 6l2 2M28 6l-2 2M12 17a4 4 0 0 1 4-4"/></svg></button>
+    </section>
+    <div class="floating-popover calendar-popover hidden" id="calendarPopover" role="dialog" aria-label="Select Recording Date"></div>
+    <div class="floating-popover cameras-popover hidden" id="camerasPopover" role="dialog" aria-label="Select Cameras and Layout"></div>
+    <div class="floating-popover display-prefs-popover hidden" id="displayPrefsPopover" role="dialog" aria-label="TV Display Preferences"></div>
+    <aside class="event-hover-card hidden" id="eventHoverCard" role="tooltip"></aside>
+    <section class="cinema-bar" id="cinemaBar" aria-label="Playback Timeline and Controls"></section>
+    <button type="button" class="summon-bar-pill hidden" id="summonBarPill" data-action="show-bar" title="Show Timeline &amp; Controls (T)">
+      <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 10L8 6L12 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>Timeline</span>
+    </button>
+    <section class="search-drawer hidden" id="searchDrawer" role="dialog" aria-modal="true" aria-label="Search Events by People and Objects"></section>
+    <section class="export-modal hidden" id="exportModal" role="dialog" aria-modal="true" aria-label="Save Video Clip"></section>
+    <section class="server-splash" id="serverSplashScreen" role="dialog" aria-modal="true" aria-label="Connect to your Sauron NVR"></section>
+    <section class="exit-modal hidden" id="exitModal" role="dialog" aria-modal="true" aria-label="Exit Sauron NVR"></section>
+    <aside class="perf-hud hidden" id="perfHud" role="status" aria-label="TV Performance Diagnostics"></aside>
+    <div class="hud-toast hidden" id="hudToast" role="status"></div>
+  </main>
+  <script src="./webOSTV.js"></script>
+  <script src="./tv-stream-player.js"></script>
+  <script src="./tv-app.js"></script>
+</body>
+</html>

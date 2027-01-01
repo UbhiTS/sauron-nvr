@@ -1,0 +1,26 @@
+# Sauron NVR — 100% Local Pluggable AI Worker Requirements
+# Core lightweight dependencies (tiny footprint, safe for slim Docker & NAS hosts).
+# Zero cloud SDKs, zero telemetry, zero mandatory GPU/TPU wheels.
+numpy>=1.26,<3
+Pillow>=10.0,<14
+
+# --- Optional Local Inference & Vision Accelerators (auto-detected at runtime) ---
+# Uncomment or install the package matching your host hardware:
+#
+# Lightweight OpenCV motion/contour/Haar acceleration (optional; NumPy+Pillow works without it):
+# opencv-python-headless>=4.10
+#
+# Google Coral Edge TPU (2026 Google AI Edge LiteRT + system libedgetpu.so.1):
+# ai-edge-litert>=1.0
+#
+# NVIDIA CUDA / TensorRT (requires NVIDIA driver + CUDA runtime):
+# onnxruntime-gpu>=1.20
+#
+# Intel OpenVINO (Intel iGPU / NPU / AVX2+VNNI CPU):
+# onnxruntime-openvino>=1.20
+#
+# CPU ONNX Runtime INT8 (universal x86 AVX2/AVX-512 & ARM64 NEON):
+# onnxruntime>=1.20
+#
+# Unit test runner (stdlib unittest also works with zero extra installs):
+# pytest>=8.0

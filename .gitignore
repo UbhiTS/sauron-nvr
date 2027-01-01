@@ -1,0 +1,38 @@
+# OS & Explorer metadata
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+
+# Editor & IDE artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs, caches, local DBs & temporary files
+*.log
+*.tmp
+_tmp*
+tmp/
+.cache/
+__pycache__/
+*.pyc
+.venv/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcarchive
+*.ipa
+venv/
+node_modules/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+.env
+.env.*
+server/sauron
+server/sauron.exe
+

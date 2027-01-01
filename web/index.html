@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sauron - Local Home NVR</title>
+  <link rel="icon" type="image/png" href="./assets/sauron-eye-logo.png" />
+  <link rel="stylesheet" href="./styles/design-tokens.css" />
+  <link rel="stylesheet" href="./styles.css?v=1.18.1" />
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Whisper-Slim 56px Glass Icon Rail (ONLY 3 Primary Items) -->
+    <aside class="rail" aria-label="Primary Navigation">
+      <div class="rail-brand-stack">
+        <button id="btn-rail-home" class="rail-brand" title="Sauron - Local Home NVR" aria-label="Sauron Home">
+          <img class="rail-brand-img" src="./assets/sauron-eye-logo.png" alt="Sauron" decoding="async" />
+        </button>
+        <span id="rail-version-tag" class="rail-version mono" title="Sauron NVR v1.18.1">v1.18.1</span>
+      </div>
+
+      <nav class="rail-nav" role="navigation">
+        <button class="rail-btn active" data-view="cameras" title="Cameras - Live &amp; Playback (1)" aria-label="Cameras">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="8" height="8" rx="2" />
+            <rect x="13" y="3" width="8" height="8" rx="2" />
+            <rect x="3" y="13" width="8" height="8" rx="2" />
+            <rect x="13" y="13" width="8" height="8" rx="2" />
+          </svg>
+          <span class="rail-tip">Cameras</span>
+        </button>
+
+        <button class="rail-btn" data-view="search" title="Search Events &amp; Faces (2)" aria-label="Search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7" />
+            <path d="M20 20l-3.8-3.8" />
+          </svg>
+          <span class="rail-tip">Search</span>
+        </button>
+      </nav>
+
+      <div class="rail-settings-dock">
+        <button id="btn-rail-diagnostics" class="rail-btn" title="Diagnostics - Bandwidth, Disk &amp; System (Shift+D)" aria-label="Diagnostics" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+          </svg>
+          <span class="rail-tip">Diagnostics</span>
+        </button>
+
+        <button class="rail-btn" data-view="settings" title="Settings - Cameras, AI &amp; Storage (3)" aria-label="Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+          <span class="rail-tip">Settings</span>
+        </button>
+      </div>
+
+      <div class="rail-bottom">
+        <button id="btn-rail-theme" class="rail-btn rail-btn-quiet" title="Switch Theme (Obsidian / Daylight)" aria-label="Switch Theme">
+          <span id="rail-theme-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          </span>
+        </button>
+
+        <a href="/tv/" class="rail-btn rail-btn-quiet" title="Open LG TV Companion View" aria-label="Open LG TV Companion View">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="13" rx="2.5" />
+            <path d="M8 20h8M12 17v3" />
+          </svg>
+        </a>
+      </div>
+    </aside>
+
+    <!-- Main Edge-to-Edge Viewport (Zero Permanent Top Bar!) -->
+    <main id="view-root" class="view-root" tabindex="-1"></main>
+  </div>
+
+  <!-- Degraded / Offline Connection Banner (Hidden When Healthy) -->
+  <div id="net-banner" class="net-banner hidden" role="status" aria-live="polite"></div>
+
+  <!-- Optional On-Demand Performance Diagnostics Drawer (Rail / Shift+D / Settings -> About) -->
+  <aside id="perf-drawer" class="perf-drawer hidden" aria-label="Performance Diagnostics"></aside>
+
+  <!-- Modals -->
+  <div id="clip-modal-backdrop" class="modal-backdrop hidden">
+    <div id="clip-modal" class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-label="Clip Preview"></div>
+  </div>
+  <div id="export-modal-backdrop" class="modal-backdrop hidden">
+    <div id="export-modal" class="modal-card" role="dialog" aria-modal="true" aria-label="Export Video Clip"></div>
+  </div>
+  <div id="add-cam-modal-backdrop" class="modal-backdrop hidden">
+    <div id="add-cam-modal" class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-label="Add Camera"></div>
+  </div>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="./stream-player.js?v=1.18.1"></script>
+  <script src="./camera-controls.js?v=1.18.1"></script>
+  <script src="./app.js?v=1.18.1"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+.git
+tmp
+docs
+tests
+ios/*
+!ios/Version.xcconfig
+**/node_modules
+**/.venv
+**/__pycache__
+**/*.pyc
+**/*.test.exe
+server/sauron
+server/sauron.exe
