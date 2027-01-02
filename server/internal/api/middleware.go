@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,7 +27,7 @@ import (
 	"sauron-nvr/internal/models"
 )
 
-const corsExposeHeaders = "Content-Range, Accept-Ranges, Content-Length, Content-Disposition, ETag, Server-Timing, X-Sauron-Cache, X-Sauron-Segment-Start-Sec, X-Sauron-Segment-End-Sec, X-Sauron-Seek-Offset-Sec, X-Sauron-Play-Start-Sec, X-Sauron-Codec, X-Sauron-Transcoded, X-Sauron-Stream-Status, X-Sauron-Segment-Tier, X-Sauron-Frame-Cache, X-Sauron-Snapshot-Cache, X-Sauron-Timeline-Cache"
+const corsExposeHeaders = "Content-Range, Accept-Ranges, Content-Length, Content-Disposition, ETag, Server-Timing, X-Sauron-Cache, X-Sauron-Segment-Start-Sec, X-Sauron-Segment-End-Sec, X-Sauron-Seek-Offset-Sec, X-Sauron-Play-Start-Sec, X-Sauron-Codec, X-Sauron-Stream-Status, X-Sauron-Segment-Tier, X-Sauron-Frame-Cache, X-Sauron-Snapshot-Cache, X-Sauron-Timeline-Cache"
 
 var (
 	jsonBufPool = sync.Pool{New: func() any { return bytes.NewBuffer(make([]byte, 0, 4096)) }}
@@ -123,7 +124,7 @@ func (s *Server) wrapMiddleware(next http.Handler) http.Handler {
 			if allowOrigin != "*" {
 				w.Header().Add("Vary", "Origin")
 			}
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Sauron-Token, Range, If-None-Match")
 			w.Header().Set("Access-Control-Expose-Headers", corsExposeHeaders)
 			w.Header().Set("Access-Control-Max-Age", "86400")
@@ -136,6 +137,11 @@ func (s *Server) wrapMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Printf("[api] PANIC WS %s %s: %v\n%s", r.Method, r.URL.Path, rec, debug.Stack())
+				}
+			}()
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -166,7 +172,10 @@ func (s *Server) wrapMiddleware(next http.Handler) http.Handler {
 }
 
 func allowedCORSOrigin(origin, reqHost string) (string, bool) {
-	if origin == "" || origin == "null" || strings.HasPrefix(origin, "file://") {
+	if origin == "" {
+		return "*", true
+	}
+	if low := strings.ToLower(origin); low == "file://" || low == tvAppOrigin || low == tvLegacyOrigin {
 		return "*", true
 	}
 	u, err := url.Parse(origin)
@@ -406,7 +415,11 @@ func (s *Server) containedMediaPath(p string) (string, bool) {
 	s.mu.RLock()
 	st := s.storageCfg
 	s.mu.RUnlock()
-	for _, base := range []string{st.RecordingDirectory, st.ExportDirectory, s.cfg.RecordingDir, s.cfg.ExportDir, s.cfg.ThumbsDir, s.cfg.DataDir, filepath.Join(os.TempDir(), "sauron-active-play")} {
+	snapDir := filepath.Join(os.TempDir(), "sauron-active-play")
+	if s.rec != nil {
+		snapDir = s.rec.ActiveSnapDir()
+	}
+	for _, base := range []string{st.RecordingDirectory, st.ExportDirectory, s.cfg.RecordingDir, s.cfg.ExportDir, s.cfg.ThumbsDir, snapDir} {
 		if resolved, ok := containedInDir(p, base); ok {
 			return resolved, true
 		}
@@ -494,4 +507,4 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-func round1(v float64) float64 { return float64(int(v*10+0.5)) / 10.0 }
+func round1(v float64) float64 { return math.Round(v*10) / 10 }

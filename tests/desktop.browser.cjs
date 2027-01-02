@@ -210,7 +210,7 @@ test("diagnostics drawer displays Browser and NVR Fleet bandwidth, H.265 vs H.26
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   const cameras = [
-    { id: "c0", name: "Front Left", subUrl: "rtsp://test/sub0" },
+    { id: "c0", name: "North Gate", subUrl: "rtsp://test/sub0" },
     { id: "c1", name: "Backyard", subUrl: "rtsp://test/sub1" },
   ];
   await page.addInitScript(() => {
@@ -261,7 +261,7 @@ test("diagnostics drawer displays Browser and NVR Fleet bandwidth, H.265 vs H.26
             { t: 3000, dtMs: 2000, totalBps: 13200000, h265Bps: 11200000, h264Bps: 2000000, otherBps: 0, egressBps: 19500000 },
           ],
           cameras: [
-            { camId: "c0", name: "Front Left", main: { codec: "H.265", width: 3840, height: 2160, bps: 4800000 }, sub: { codec: "H.264", width: 704, height: 480, bps: 900000 }, totalBps: 5700000, avg1mBps: 5600000, windowBytes: 42000000, estGbPerDay: 60.5, recorders: 2, viewers: 1, seriesBps: [5400000, 5700000], mainSeriesBps: [4600000, 4800000], subSeriesBps: [800000, 900000] },
+            { camId: "c0", name: "North Gate", main: { codec: "H.265", width: 3840, height: 2160, bps: 4800000 }, sub: { codec: "H.264", width: 704, height: 480, bps: 900000 }, totalBps: 5700000, avg1mBps: 5600000, windowBytes: 42000000, estGbPerDay: 60.5, recorders: 2, viewers: 1, seriesBps: [5400000, 5700000], mainSeriesBps: [4600000, 4800000], subSeriesBps: [800000, 900000] },
             { camId: "c1", name: "Backyard", main: { codec: "H.265", width: 3840, height: 2160, bps: 6400000 }, sub: { codec: "H.264", width: 704, height: 480, bps: 1100000 }, totalBps: 7500000, avg1mBps: 7200000, windowBytes: 54000000, estGbPerDay: 77.8, recorders: 2, viewers: 1, seriesBps: [7000000, 7500000], mainSeriesBps: [5900000, 6400000], subSeriesBps: [1100000, 1100000] },
           ],
           health: { recordersActive: 4, recordersHealthy: 4, diskFreeBytes: 2968681394995, diskTotalBytes: 7806532263936, diskUsedPct: 62.0, snapHitPct: 96.4, goroutines: 42, sseClients: 1 },
@@ -293,7 +293,7 @@ test("diagnostics drawer displays Browser and NVR Fleet bandwidth, H.265 vs H.26
             { date: "2026-12-10", segments: 1600, mainBytes: 128000000000, subBytes: 22000000000, totalBytes: 150000000000 },
           ],
           cameras: [
-            { camId: "c0", name: "Front Left", mainBytes: 580000000000, subBytes: 100000000000, totalBytes: 680000000000, last24hBytes: 68000000000, continuity24hPct: 99.8, events24h: 15, totalSegments: 7200, recordedHours: 240, oldestDate: "2026-12-01", newestDate: "2026-12-10", workersTotal: 2, workersHealthy: 2, workerRestarts: 0 },
+            { camId: "c0", name: "North Gate", mainBytes: 580000000000, subBytes: 100000000000, totalBytes: 680000000000, last24hBytes: 68000000000, continuity24hPct: 99.8, events24h: 15, totalSegments: 7200, recordedHours: 240, oldestDate: "2026-12-01", newestDate: "2026-12-10", workersTotal: 2, workersHealthy: 2, workerRestarts: 0 },
             { camId: "c1", name: "Backyard", mainBytes: 700000000000, subBytes: 120000000000, totalBytes: 820000000000, last24hBytes: 82000000000, continuity24hPct: 99.4, events24h: 27, totalSegments: 8644, recordedHours: 240, oldestDate: "2026-12-01", newestDate: "2026-12-10", workersTotal: 2, workersHealthy: 2, workerRestarts: 0 },
           ],
         },
@@ -316,14 +316,14 @@ test("diagnostics drawer displays Browser and NVR Fleet bandwidth, H.265 vs H.26
             ],
           },
           runtime: { version: "v1.18.0", uptimeSec: 3720, go2rtcRestarts: 0, motionListeners: 14, sseClients: 1, goroutines: 180, heapAllocMb: 25.4, sysMb: 158, numGc: 40, gcPauseTotalMs: 85.2 },
-          viewers: [{ client: "192.168.1.50", remoteIp: "192.168.1.50", protocol: "RTSP", streamCount: 2, streams: ["Front Left (Sub)", "Backyard (Sub)"], egressBps: 2100000 }],
+          viewers: [{ client: "192.168.1.50", remoteIp: "192.168.1.50", protocol: "RTSP", streamCount: 2, streams: ["North Gate (Sub)", "Backyard (Sub)"], egressBps: 2100000 }],
           caches: {
             db: { dbBytes: 16777216, walBytes: 2097152, writerWaits: 3, writerWaitMs: 420 },
             go2rtc: { snapCacheEntries: 27, snapCacheBytes: 5242880, snapHits: 40, snapStaleHits: 10, snapMisses: 5, snapNativeHTTP: 45, snapFFmpegFallback: 0 },
             playbackIndex: { memoryEntries: 18, diskHits: 71, prewarmed: 21 },
             timelineCache: { entries: 4, maxSize: 16, bytes: 3900000 },
             frameCache: { hits: 12, misses: 2 },
-            semaphores: { frameInUse: 0, frameCap: 3, h264InUse: 0, h264Cap: 2 },
+            semaphores: { frameInUse: 0, frameCap: 3 },
           },
           routes: [{ route: "GET /api/v1/timeline", count: 12, p50Ms: 120.4, p95Ms: 245.2, maxMs: 310.1, errors: 0 }],
         },
@@ -343,10 +343,10 @@ test("diagnostics drawer displays Browser and NVR Fleet bandwidth, H.265 vs H.26
   assert.equal(await page.locator("#btn-rail-diagnostics").getAttribute("aria-pressed"), "true");
   assert.deepEqual(await page.evaluate(() => window.telemetryEvents), [true]);
 
-  // Browser tab: default sorted by bitrate desc (Backyard 5.4M above Front Left 900k)
+  // Browser tab: default sorted by bitrate desc (Backyard 5.4M above North Gate 900k)
   await page.locator("#perf-drawer svg.perf-chart-svg").waitFor();
   const browserRows = await page.locator("#perf-drawer tbody tr.perf-cam-row .perf-cam-name").allTextContents();
-  assert.deepEqual(browserRows, ["Backyard", "Front Left"]);
+  assert.deepEqual(browserRows, ["Backyard", "North Gate"]);
   const drawerText = await page.locator("#perf-drawer").textContent();
   assert.match(drawerText, /6\.30 Mb\/s/);
   assert.match(drawerText, /3840x2160/);
@@ -364,15 +364,15 @@ test("diagnostics drawer displays Browser and NVR Fleet bandwidth, H.265 vs H.26
   assert.match(fleetText, /13\.20 Mb\/s/);
   assert.match(fleetText, /H\.265 is \d+\.\dx more efficient\/px/);
   const fleetRows = await page.locator("#perf-drawer tbody tr.perf-cam-row .perf-cam-name").allTextContents();
-  assert.deepEqual(fleetRows, ["Backyard", "Front Left"]);
+  assert.deepEqual(fleetRows, ["Backyard", "North Gate"]);
 
   // Click Camera header to sort ascending alphabetically
   await page.locator('#perf-drawer th[data-perf-sort="name"]').click();
   const sortedByName = await page.locator("#perf-drawer tbody tr.perf-cam-row .perf-cam-name").allTextContents();
-  assert.deepEqual(sortedByName, ["Backyard", "Front Left"]);
+  assert.deepEqual(sortedByName, ["Backyard", "North Gate"]);
   await page.locator('#perf-drawer th[data-perf-sort="name"]').click();
   const sortedByNameDesc = await page.locator("#perf-drawer tbody tr.perf-cam-row .perf-cam-name").allTextContents();
-  assert.deepEqual(sortedByNameDesc, ["Front Left", "Backyard"]);
+  assert.deepEqual(sortedByNameDesc, ["North Gate", "Backyard"]);
 
   // Switch to Disk & Rec tab and verify volume bar, daily SVG chart, and per-camera recording stats
   await page.locator('#perf-drawer [data-perf-tab="disk"]').click();
@@ -386,7 +386,7 @@ test("diagnostics drawer displays Browser and NVR Fleet bandwidth, H.265 vs H.26
   assert.match(diskText, /4\/4 OK/);
   assert.match(diskText, /~14\.5d free/);
   const diskRows = await page.locator("#perf-drawer tbody tr .perf-cam-name").allTextContents();
-  assert.deepEqual(diskRows, ["Backyard", "Front Left"]);
+  assert.deepEqual(diskRows, ["Backyard", "North Gate"]);
 
   // Switch to System tab and verify CPU/iowait chart, Disk I/O chart, viewers, caches, and routes
   await page.locator('#perf-drawer [data-perf-tab="system"]').click();
@@ -397,7 +397,7 @@ test("diagnostics drawer displays Browser and NVR Fleet bandwidth, H.265 vs H.26
   assert.match(sysText, /520 MB RSS/);
   assert.match(sysText, /W 11\.0 MB\/s/);
   assert.match(sysText, /96\/1024/);
-  assert.match(sysText, /192\.168\.1\.21/);
+  assert.match(sysText, /192\.168\.1\.50/);
   assert.match(sysText, /GET \/api\/v1\/timeline/);
 
   // Closing the drawer disables client telemetry immediately and clears rail active state

@@ -1,6 +1,6 @@
 /* Sauron NVR - Hardened Live & Recorded Video Stream Engine
    Live: MSE fMP4 WS (HEVC+H.264) -> Main MSE -> WebRTC -> Bounded ETag Snapshot
-   Playback: Byte-range fMP4 with <1ms same-segment seek & auto H.264 fallback */
+   Playback: Native byte-range fMP4 with <1ms same-segment seek */
 (function (global) {
   "use strict";
 
@@ -29,6 +29,7 @@
     };
   };
   function flushBwTick() {
+    if (typeof document !== "undefined" && document.hidden) return;
     const nowPerf = performance.now();
     const dtSec = bwLastTickAt > 0 ? Math.max(0.25, Math.min(5, (nowPerf - bwLastTickAt) / 1000)) : 1;
     bwLastTickAt = nowPerf;
@@ -328,6 +329,7 @@
 
     function cleanupTransport() {
       clearDecodeListener();
+      if (timers.stall) { clearInterval(timers.stall); timers.stall = null; }
       for (const k in timers) {
         if (timers[k]) { clearTimeout(timers[k]); timers[k] = null; }
       }
@@ -561,7 +563,10 @@
     function freezePoster() {
       if (!snapImg) return;
       const frozen = captureVideoFrame(videoEl);
-      if (frozen) { snapImg.src = frozen; snapEtag = ""; }
+      if (frozen) {
+        if (snapBlobUrl) { URL.revokeObjectURL(snapBlobUrl); snapBlobUrl = null; }
+        snapImg.src = frozen; snapEtag = "";
+      }
       if (frozen || hasLoadedSnap()) snapImg.style.opacity = "1";
     }
 
@@ -784,10 +789,9 @@
     let destroyed = false, suspended = false, curDateIso = opts.dateIso;
     const curCamId = opts.camId, curTier = opts.tier === "sub" ? "sub" : "main";
     let baseSec = Math.max(0, Math.round(Number(opts.startSec) || 0)), targetReqSec = baseSec;
-    let loadedSegStartSec = null, loadedSegEndSec = null, loadedSegTier = "", loadedDateIso = "";
+    let loadedSegStartSec = null, loadedSegEndSec = null, loadedSegTier = "", loadedDateIso = "", loadedSegCodec = "";
     let resolvedTierLabel = curTier === "sub" ? "Sub MP4" : "4K MP4";
     let hasPendingSeek = false, pendingSeekOffset = 0, seekingToTarget = false;
-    let usingH264 = !browserSupportsHevcMp4();
     let curSpeed = Number(opts.speed) || 1, shouldPlay = opts.playing !== false, holdPlay = Boolean(opts.holdPlay);
     let activeSeekEpoch = Number(opts.seekEpoch) || 0, seekReadyReported = false, head = null;
     let tSeekStart = performance.now(), lastSeekMs = 0, lastStatus = "connecting", lastError = "", desiredMuted = opts.muted !== false;
@@ -860,12 +864,18 @@
       lastStatus = "playback"; onState("playback", resolvedTierLabel);
       maybeResolveSeekReady();
     }
-    function triggerH264Fallback() {
-      if (destroyed || usingH264) return false;
-      usingH264 = true;
-      loadedSegStartSec = loadedSegEndSec = null;
-      loadAt(curDateIso, targetReqSec, shouldPlay, true);
-      return true;
+    const isHevcCodec = (c) => {
+      const s = String(c || "").toLowerCase();
+      return s === "hevc" || s === "h265" || s === "h.265" || s.startsWith("hvc1") || s.startsWith("hev1");
+    };
+    function markUnsupportedCodec() {
+      cancelPrepare();
+      lastError = "H.265 (HEVC) not supported";
+      lastStatus = "unsupported";
+      loadedSegStartSec = loadedSegEndSec = null; seekingToTarget = hasPendingSeek = false;
+      resetVideo(videoEl);
+      onState("unsupported", "H.265 (HEVC) not supported in this browser");
+      notifySeekReady("unsupported");
     }
 
     const listeners = {
@@ -880,11 +890,14 @@
       },
       canplay: () => {
         if (head || !videoEl.src) return;
-        if (!usingH264 && videoEl.readyState >= 2 && videoEl.videoWidth === 0 && videoEl.videoHeight === 0 && triggerH264Fallback()) return;
+        if (videoEl.readyState >= 2 && videoEl.videoWidth === 0 && videoEl.videoHeight === 0 && isHevcCodec(loadedSegCodec)) {
+          markUnsupportedCodec();
+          return;
+        }
         applyPendingSeek(); videoEl.style.opacity = "1";
         tryDo(() => { videoEl.playbackRate = Math.max(0.25, Math.min(16, curSpeed)); });
         doPlay();
-        lastStatus = "playback"; onState("playback", usingH264 ? "H.264" : resolvedTierLabel);
+        lastStatus = "playback"; onState("playback", resolvedTierLabel);
         maybeResolveSeekReady();
       },
       error: () => {
@@ -892,7 +905,10 @@
         cancelPrepare();
         const code = videoEl.error?.code || 0;
         lastError = `MediaError ${code}`;
-        if ((code === 3 || code === 4) && triggerH264Fallback()) return;
+        if ((code === 3 || code === 4) && isHevcCodec(loadedSegCodec)) {
+          markUnsupportedCodec();
+          return;
+        }
         lastStatus = "no-recording"; onState("no-recording", "No Recording"); notifySeekReady("no-recording");
       },
       ended: () => {
@@ -910,11 +926,9 @@
 
     function commitSegmentLoad(resolvedStart, resolvedEnd, activeTier, segCodec, reqSec, baseUrl, forceReload) {
       resolvedTierLabel = activeTier === "sub" ? "Sub MP4" : "4K MP4";
-      const codecLc = String(segCodec || "").toLowerCase();
-      if (usingH264 && codecLc !== "h264" && codecLc !== "avc1") {
-        baseSec = reqSec; loadedSegStartSec = loadedSegEndSec = null; loadedSegTier = activeTier; loadedDateIso = curDateIso;
-        hasPendingSeek = seekingToTarget = false; pendingSeekOffset = 0;
-        videoEl.src = `${baseUrl}&format=h264`; videoEl.load();
+      loadedSegCodec = String(segCodec || "").toLowerCase();
+      if (!browserSupportsHevcMp4() && isHevcCodec(loadedSegCodec)) {
+        markUnsupportedCodec();
         return;
       }
       const offset = Math.max(0, reqSec - resolvedStart);
@@ -949,7 +963,7 @@
       }
 
       const baseUrl = `/api/v1/recordings/play?camera=${encodeURIComponent(curCamId)}&date=${encodeURIComponent(curDateIso)}&sec=${reqSec}&tier=${encodeURIComponent(curTier)}`;
-      lastStatus = "connecting"; onState("connecting", usingH264 ? "Transcoding H.264" : "Seeking");
+      lastStatus = "connecting"; onState("connecting", "Seeking");
 
       // Fast Path 2 (0 HEAD): single-segment timeline bar already carries exact segment bounds + codec
       if (!forceReload && findSegment) {
@@ -974,6 +988,7 @@
         .then((resp) => {
           if (request !== head) return;
           if (resp.status === 404) return unavailable("no-recording", "No Recording");
+          if (resp.status === 415) return unavailable("unsupported", "H.265 (HEVC) not supported in this browser");
           if (!resp.ok) return unavailable("offline", `Recording HTTP ${resp.status}`);
           const activeTier = String(resp.headers.get("X-Sauron-Segment-Tier") || curTier).toLowerCase() === "sub" ? "sub" : "main";
           const segStart = Number(resp.headers.get("X-Sauron-Segment-Start-Sec") || NaN);
@@ -1004,7 +1019,7 @@
         const bufferSec = ranges?.length ? Number(Math.max(0, ranges.end(ranges.length - 1) - (Number(videoEl.currentTime) || 0)).toFixed(2)) : 0;
         return {
           kind: "playback", camId: curCamId, streamSrc: `${curCamId}:${curTier}`, tier: curTier, status: lastStatus,
-          transport: usingH264 ? "H.264" : resolvedTierLabel, codec: usingH264 ? "H.264" : (curTier === "sub" ? "H.264" : "HEVC"),
+          transport: resolvedTierLabel, codec: isHevcCodec(loadedSegCodec) ? "HEVC" : (loadedSegCodec ? loadedSegCodec.toUpperCase() : (curTier === "sub" ? "H.264" : "HEVC")),
           width: Number(videoEl?.videoWidth) || 0, height: Number(videoEl?.videoHeight) || 0,
           fps: fpsVal, droppedFrames: droppedVal,
           bps: 0, avg1mBps: 0, windowBytes: 0, totalBytes: 0, seriesBps: [],

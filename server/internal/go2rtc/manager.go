@@ -112,11 +112,9 @@ type Manager struct {
 	haAliases         map[string]string
 	snapTargets       map[string]*snapTarget
 
-	syncMu       sync.Mutex
-	vaapiOnce    sync.Once
-	vaapiOK      atomic.Bool
-	vaapiDev     string
-	vaapiProbeFn func() bool
+	syncMu            sync.Mutex
+	wg                sync.WaitGroup
+	allowLoopbackSnap bool
 
 	snapMu       sync.Mutex
 	snapTTL      time.Duration
@@ -187,84 +185,29 @@ func writeJSONErr(w http.ResponseWriter, code int, msg string) {
 
 func isAllowedWSOrigin(r *http.Request) bool {
 	orig := strings.TrimSpace(r.Header.Get("Origin"))
-	if orig == "" || orig == "null" || strings.HasPrefix(strings.ToLower(orig), "file://") {
+	if orig == "" {
+		return true
+	}
+	low := strings.ToLower(orig)
+	if low == "file://" || low == "file://com.sauron.nvr.tv" || low == "file://com.sauron.nvr.tv-webos" {
 		return true
 	}
 	u, err := url.Parse(orig)
-	if err != nil {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
 	host, reqHost := strings.ToLower(u.Hostname()), strings.ToLower(r.Host)
 	if h, _, e := net.SplitHostPort(reqHost); e == nil {
 		reqHost = h
 	}
-	if host == "" || host == reqHost || host == "localhost" || strings.HasSuffix(host, ".local") {
+	if host == "" {
+		return false
+	}
+	if host == reqHost || host == "localhost" || strings.HasSuffix(host, ".local") {
 		return true
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
-}
-
-func (m *Manager) supportsVAAPIEncode() bool {
-	m.vaapiOnce.Do(func() {
-		ok, dev := false, ""
-		if m.vaapiProbeFn != nil {
-			ok = m.vaapiProbeFn()
-			if ok {
-				dev = "/dev/dri/renderD128"
-			}
-		} else {
-			ok, dev = probeVAAPIEncode(m.cfg)
-		}
-		m.mu.Lock()
-		m.vaapiDev = dev
-		m.mu.Unlock()
-		m.vaapiOK.Store(ok)
-	})
-	return m.vaapiOK.Load()
-}
-
-// SupportsVAAPIEncode reports whether verified hardware h264_vaapi encoding passed self-test on this host.
-func (m *Manager) SupportsVAAPIEncode() bool {
-	return m != nil && m.supportsVAAPIEncode()
-}
-
-// VAAPIDevice returns the verified DRM render node path (e.g. /dev/dri/renderD128) if VAAPI encode passed.
-func (m *Manager) VAAPIDevice() string {
-	if m == nil || !m.supportsVAAPIEncode() {
-		return ""
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.vaapiDev
-}
-
-func probeVAAPIEncode(cfg *config.Config) (bool, string) {
-	nodes, err := filepath.Glob("/dev/dri/renderD*")
-	if err != nil || len(nodes) == 0 {
-		return false, ""
-	}
-	bin := "ffmpeg"
-	if cfg != nil && cfg.FFmpegBin != "" {
-		bin = cfg.FFmpegBin
-	}
-	ffmpegPath, err := exec.LookPath(bin)
-	if err != nil {
-		return false, ""
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, ffmpegPath,
-		"-hide_banner", "-loglevel", "error", "-nostdin", "-vaapi_device", nodes[0],
-		"-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.05",
-		"-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-frames:v", "1", "-f", "null", "-",
-	)
-	if err := cmd.Run(); err != nil {
-		log.Printf("[go2rtc] VAAPI h264_vaapi self-test failed on %s (%v) - disabling #hardware", nodes[0], err)
-		return false, ""
-	}
-	log.Printf("[go2rtc] VAAPI h264_vaapi self-test passed on %s (hardware transcoding enabled)", nodes[0])
-	return true, nodes[0]
 }
 
 func isAllowedCameraStreamURL(raw string) bool {
@@ -283,17 +226,17 @@ func isAllowedCameraStreamURL(raw string) bool {
 	return false
 }
 
-func buildSnapTarget(cam models.Camera) *snapTarget {
+func (m *Manager) buildSnapTarget(cam models.Camera) *snapTarget {
 	host, user, pass := camnet.CameraCredentials(cam)
 	snapURL := ""
 	if rawSnap := strings.TrimSpace(cam.SnapshotURL); strings.HasPrefix(strings.ToLower(rawSnap), "http://") || strings.HasPrefix(strings.ToLower(rawSnap), "https://") {
 		if u, err := url.Parse(rawSnap); err == nil && u.Hostname() != "" {
-			if ip := net.ParseIP(u.Hostname()); ip == nil || (!ip.IsLinkLocalUnicast() && !ip.IsMulticast()) {
+			if camnet.ValidateCameraHost(u.Hostname(), m != nil && m.allowLoopbackSnap) == nil {
 				snapURL = u.String()
 			}
 		}
 	}
-	if snapURL == "" && host != "" {
+	if snapURL == "" && host != "" && camnet.ValidateCameraHost(host, m != nil && m.allowLoopbackSnap) == nil {
 		snapURL = camnet.BaseHTTPURL(host, cam.OnvifPort) + "/cgi-bin/snapshot.cgi?channel=1"
 	}
 	if snapURL == "" {
@@ -318,15 +261,10 @@ func receiveURL(cam models.Camera, rawURL string) string {
 	return strings.Join(parts, "#") + "#backchannel=0"
 }
 
-func streamSourcesFor(streamName, rawURL string, includeAudio, isSub, hwAccel bool) []string {
+func streamSourcesFor(streamName, rawURL string, includeAudio, isSub bool) []string {
 	sources := []string{html.UnescapeString(strings.TrimSpace(rawURL))}
 	if includeAudio && !isSub {
 		sources = append(sources, fmt.Sprintf("ffmpeg:%s#audio=aac#raw=-ar 48000 -ac 2", streamName))
-	}
-	if hwAccel {
-		sources = append(sources, fmt.Sprintf("ffmpeg:%s#video=h264#hardware", streamName))
-	} else if isSub {
-		sources = append(sources, fmt.Sprintf("ffmpeg:%s#video=h264#raw=-threads 1", streamName))
 	}
 	return sources
 }
@@ -439,7 +377,7 @@ func (m *Manager) buildYAMLWithAudio(cameras []models.Camera, audioMap map[strin
 	}
 	modules := []string{"api", "ws", "http", "rtsp", "webrtc", "mp4", "hls", "mjpeg", "rtmp", "onvif", "isapi", "dvrip", "bubble", "tapo", "ffmpeg", "srtp"}
 	if m.cfg.Go2RTCAllowExec || m.cfg.HAEnabled {
-		// Loopback-only internal exec module required by go2rtc's ffmpeg module for HA WebRTC #audio=opus and H.264 fallback.
+		// Loopback-only internal exec module required by go2rtc's ffmpeg module for #audio=aac and HA WebRTC #audio=opus.
 		modules = append(modules, "exec")
 	}
 	doc := map[string]any{
@@ -469,20 +407,19 @@ func (m *Manager) buildYAMLWithAudio(cameras []models.Camera, audioMap map[strin
 			}
 		}
 	}
-	hwAccel := m.supportsVAAPIEncode()
 	for _, cam := range cameras {
 		if !reSafeStreamSrc.MatchString(cam.ID) || !isAllowedCameraStreamURL(cam.MainURL) {
 			continue
 		}
 		hasSub := isAllowedCameraStreamURL(cam.SubURL)
-		streams[cam.ID], reg[cam.ID] = streamSourcesFor(cam.ID, receiveURL(cam, cam.MainURL), m.mainAudioNeedsTranscode(cam, audioMap), false, hwAccel), true
-		tgt := buildSnapTarget(cam)
+		streams[cam.ID], reg[cam.ID] = streamSourcesFor(cam.ID, receiveURL(cam, cam.MainURL), m.mainAudioNeedsTranscode(cam, audioMap), false), true
+		tgt := m.buildSnapTarget(cam)
 		if tgt != nil {
 			targets[cam.ID] = tgt
 		}
 		sub := cam.ID + "_sub"
 		if hasSub {
-			streams[sub], reg[sub] = streamSourcesFor(sub, receiveURL(cam, cam.SubURL), false, true, hwAccel), true
+			streams[sub], reg[sub] = streamSourcesFor(sub, receiveURL(cam, cam.SubURL), false, true), true
 			if tgt != nil {
 				targets[sub] = tgt
 			}
@@ -525,6 +462,19 @@ func (m *Manager) SyncConfig(cameras []models.Camera) error {
 		}
 	}
 	audioMap := m.probeCameraAudioMap(cameras)
+	activeAudioURLs := make(map[string]bool, len(cameras))
+	for _, cam := range cameras {
+		if u := html.UnescapeString(strings.TrimSpace(cam.MainURL)); u != "" {
+			activeAudioURLs[u] = true
+		}
+	}
+	m.audioMu.Lock()
+	for k := range m.audioCache {
+		if !activeAudioURLs[k] {
+			delete(m.audioCache, k)
+		}
+	}
+	m.audioMu.Unlock()
 	yamlBytes, err := m.buildYAMLWithAudio(cameras, audioMap)
 	if err != nil {
 		return fmt.Errorf("marshal go2rtc yaml: %w", err)
@@ -569,18 +519,18 @@ func (m *Manager) hotPushStreams(cameras []models.Camera, audioMap map[string]Au
 		name string
 		srcs []string
 	}
-	hwAccel, desired := m.supportsVAAPIEncode(), map[string]bool{}
+	desired := map[string]bool{}
 	var jobs []job
 	for _, cam := range cameras {
 		if !reSafeStreamSrc.MatchString(cam.ID) || !isAllowedCameraStreamURL(cam.MainURL) {
 			continue
 		}
 		desired[cam.ID] = true
-		jobs = append(jobs, job{cam.ID, streamSourcesFor(cam.ID, receiveURL(cam, cam.MainURL), m.mainAudioNeedsTranscode(cam, audioMap), false, hwAccel)})
+		jobs = append(jobs, job{cam.ID, streamSourcesFor(cam.ID, receiveURL(cam, cam.MainURL), m.mainAudioNeedsTranscode(cam, audioMap), false)})
 		if isAllowedCameraStreamURL(cam.SubURL) {
 			sub := cam.ID + "_sub"
 			desired[sub] = true
-			jobs = append(jobs, job{sub, streamSourcesFor(sub, receiveURL(cam, cam.SubURL), false, true, hwAccel)})
+			jobs = append(jobs, job{sub, streamSourcesFor(sub, receiveURL(cam, cam.SubURL), false, true)})
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -630,7 +580,9 @@ func (m *Manager) Start(ctx context.Context) {
 		log.Printf("[go2rtc] %s", m.lastErr)
 		return
 	}
+	m.wg.Add(1)
 	go func() {
+		defer m.wg.Done()
 		backoff := time.Second
 		for ctx.Err() == nil {
 			procCtx, cancel := context.WithCancel(ctx)
@@ -681,6 +633,13 @@ func (m *Manager) Start(ctx context.Context) {
 	}()
 }
 
+// Wait blocks until the supervised go2rtc goroutine has exited cleanly.
+func (m *Manager) Wait() {
+	if m != nil {
+		m.wg.Wait()
+	}
+}
+
 func (m *Manager) getJSON(ctx context.Context, path string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.cfg.Go2RTCAPIURL+path, nil)
 	if err != nil {
@@ -690,9 +649,11 @@ func (m *Manager) getJSON(ctx context.Context, path string, dst any) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode >= 400 {
 		return fmt.Errorf("go2rtc status %d", resp.StatusCode)
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(dst)
@@ -783,7 +744,7 @@ func (m *Manager) Status() map[string]any {
 	}
 }
 
-// Diagnostics exposes detailed go2rtc, VAAPI, and zero-leak SWR snapshot metrics.
+// Diagnostics exposes detailed go2rtc and zero-leak SWR snapshot metrics.
 func (m *Manager) Diagnostics() map[string]any {
 	st := m.Status()
 	m.mu.Lock()
@@ -792,7 +753,6 @@ func (m *Manager) Diagnostics() map[string]any {
 	m.snapMu.Lock()
 	st["snapCacheEntries"], st["snapCacheBytes"], st["snapInFlight"] = m.snapCache.Len(), m.snapCache.CurBytes, len(m.snapFlight)
 	m.snapMu.Unlock()
-	st["vaapiEncodeSupported"] = m.vaapiOK.Load()
 	st["snapHits"], st["snapStaleHits"], st["snapMisses"] = m.snapHits.Load(), m.snapStaleHits.Load(), m.snapMisses.Load()
 	st["snap304s"], st["snapErrors"] = m.snap304s.Load(), m.snapErrors.Load()
 	st["snapNativeHTTP"], st["snapFFmpegFallback"] = m.snapNativeOK.Load(), m.snapFFmpegOK.Load()
@@ -840,8 +800,14 @@ func (m *Manager) proxyWS(w http.ResponseWriter, r *http.Request, upQuery url.Va
 	upConn, resp, err := dialer.DialContext(r.Context(), fmt.Sprintf("%s/api/ws?%s", wsBase, upQuery.Encode()), nil)
 	if err != nil {
 		status := http.StatusBadGateway
-		if resp != nil && resp.StatusCode >= 400 {
-			status = resp.StatusCode
+		if resp != nil {
+			if resp.StatusCode >= 400 {
+				status = resp.StatusCode
+			}
+			if resp.Body != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
 		}
 		writeJSONErr(w, status, "go2rtc ws dial failed")
 		return
@@ -853,8 +819,11 @@ func (m *Manager) proxyWS(w http.ResponseWriter, r *http.Request, upQuery url.Va
 	}
 	defer clientConn.Close()
 
+	clientConn.SetReadLimit(1 << 20)
+	upConn.SetReadLimit(16 << 20)
 	_ = clientConn.SetReadDeadline(time.Now().Add(65 * time.Second))
 	clientConn.SetPongHandler(func(string) error { return clientConn.SetReadDeadline(time.Now().Add(65 * time.Second)) })
+	var clientWriteMu sync.Mutex
 	done := make(chan struct{}, 2)
 	pump := func(dst, src *websocket.Conn) {
 		defer func() { done <- struct{}{} }()
@@ -866,13 +835,23 @@ func (m *Manager) proxyWS(w http.ResponseWriter, r *http.Request, upQuery url.Va
 			if src == clientConn {
 				_ = src.SetReadDeadline(time.Now().Add(65 * time.Second))
 			}
+			if dst == clientConn {
+				clientWriteMu.Lock()
+			}
 			_ = dst.SetWriteDeadline(time.Now().Add(15 * time.Second))
 			writer, err := dst.NextWriter(mt)
-			if err != nil {
-				return
+			if err == nil {
+				// Gorilla streams into its pooled buffer. Never finalize a partial message.
+				if _, cErr := io.Copy(writer, reader); cErr != nil {
+					err = cErr
+				} else {
+					err = writer.Close()
+				}
 			}
-			// Gorilla streams into its pooled buffer. Never finalize a partial message.
-			if _, err := io.Copy(writer, reader); err != nil || writer.Close() != nil {
+			if dst == clientConn {
+				clientWriteMu.Unlock()
+			}
+			if err != nil {
 				return
 			}
 		}
@@ -886,8 +865,10 @@ func (m *Manager) proxyWS(w http.ResponseWriter, r *http.Request, upQuery url.Va
 		case <-done:
 			return
 		case <-tk.C:
-			// WriteControl may run concurrently with the data writer.
-			if clientConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)) != nil {
+			clientWriteMu.Lock()
+			pErr := clientConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second))
+			clientWriteMu.Unlock()
+			if pErr != nil {
 				return
 			}
 		}
@@ -958,7 +939,11 @@ func (m *Manager) HandleHLS(w http.ResponseWriter, r *http.Request) {
 		writeJSONErr(w, http.StatusBadRequest, "invalid hls request")
 		return
 	}
-	resp, err := m.httpClient.Do(req)
+	client := m.streamClient
+	if strings.HasSuffix(subPath, ".m3u8") {
+		client = m.httpClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		writeJSONErr(w, http.StatusBadGateway, "go2rtc hls unreachable")
 		return
@@ -1213,14 +1198,29 @@ func (m *Manager) grabRTSPKeyframeFFmpeg(ctx context.Context, rtspURL string) ([
 		"-rtsp_transport", "tcp", "-timeout", "5000000", "-i", rtspURL,
 		"-an", "-sn", "-dn", "-frames:v", "1", "-q:v", "5", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
 	)
-	cmd.WaitDelay = time.Second
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
 			return cmd.Process.Kill()
 		}
 		return nil
 	}
-	return cmd.Output()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	data, rErr := io.ReadAll(io.LimitReader(stdout, 10<<20))
+	wErr := cmd.Wait()
+	if rErr != nil {
+		return nil, rErr
+	}
+	if wErr != nil {
+		return nil, wErr
+	}
+	return data, nil
 }
 
 // HandleSnapshot serves GET /api/stream/snapshot?src=<camId>[&w=384] with SWR, ETag/304, and Server-Timing.

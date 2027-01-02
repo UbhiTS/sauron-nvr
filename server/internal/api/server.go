@@ -36,7 +36,7 @@ import (
 )
 
 // ServerVersion is the canonical Sauron NVR server release version.
-const ServerVersion = "v1.18.1"
+const ServerVersion = "v1.19.0"
 
 var trustedLANStatus = map[string]any{"mode": "trusted-lan", "authEnabled": false, "authenticated": true, "role": "admin"}
 
@@ -83,12 +83,15 @@ type Server struct {
 	ffmpegOnce    sync.Once
 	ffmpegPath    string
 
-	h264Sem    chan struct{}
-	playback   recorder.PlaybackIndex
-	frameSem   chan struct{}
-	frameCache *frameLRU
-	tlCache    *timelineCache
-	frameCmd   func(ctx context.Context, name string, args ...string) ([]byte, error)
+	playback             recorder.PlaybackIndex
+	frameSem             chan struct{}
+	testStreamSem        chan struct{}
+	discoverSem          chan struct{}
+	backfillSem          chan struct{}
+	frameCache           *frameLRU
+	tlCache              *timelineCache
+	allowLoopbackCameras bool
+	frameCmd             func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
 func NewServer(ctx context.Context, cfg *config.Config, store *db.Store, hw *models.HardwareProfile, g2 *go2rtc.Manager, rec *recorder.Manager, exp *exporter.Service, aiBridge *ai.Bridge) *Server {
@@ -97,17 +100,14 @@ func NewServer(ctx context.Context, cfg *config.Config, store *db.Store, hw *mod
 		snapFn = g2.FetchSnapshotResized
 	}
 	host, _ := os.Hostname()
-	h264Cap := 4
-	if runtime.NumCPU() <= 4 {
-		h264Cap = 2
-	}
 	s := &Server{
 		cfg: cfg, store: store, hw: hw, g2: g2, rec: rec, exp: exp, aiBridge: aiBridge,
 		motionTracker: ai.NewMotionEventTracker(store, cfg.ThumbsDir, snapFn),
 		startedAt:     time.Now(), hostname: host, rootCtx: ctx, metrics: newRouteMetrics(), hub: newEventHub(),
 		indoor:        newIndoorControls(ctx),
 		motionWorkers: map[string]activeMotionListener{}, encoderCaps: map[string]*models.CameraEncoderCaps{},
-		dirCache: map[string]cachedDirProbe{}, h264Sem: make(chan struct{}, h264Cap), frameSem: make(chan struct{}, 3),
+		dirCache: map[string]cachedDirProbe{}, frameSem: make(chan struct{}, 3),
+		testStreamSem: make(chan struct{}, 4), discoverSem: make(chan struct{}, 2), backfillSem: make(chan struct{}, 4),
 		frameCache: newFrameLRU(192, 6<<20, 2*time.Minute), tlCache: newTimelineCache(16, 4<<20, 10*time.Second),
 	}
 	s.layoutRev.Store(1)
@@ -186,6 +186,21 @@ func (s *Server) ffmpegBinary() string {
 		}
 	})
 	return s.ffmpegPath
+}
+
+// Close releases background playback indexers, motion listeners, and active camera warnings.
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	for id, w := range s.motionWorkers {
+		w.cancel()
+		delete(s.motionWorkers, id)
+	}
+	s.mu.Unlock()
+	s.playback.Stop()
+	s.indoor.Close()
 }
 
 func (s *Server) SyncAllCameras() {
@@ -438,23 +453,43 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	writeHB := func() {
-		cRev, eRev, dRev := s.store.Revisions()
-		_, _ = fmt.Fprintf(w, "event: heartbeat\ndata: {\"camerasRev\":%d,\"layoutRev\":%d,\"eventsRev\":%d,\"daysRev\":%d,\"segmentsRev\":%d,\"startedAtMs\":%d,\"serverTimeMs\":%d}\n\n", cRev, s.layoutRev.Load(), eRev, dRev, s.store.SegmentsRev(), s.startedAt.UnixMilli(), time.Now().UnixMilli())
+	rc := http.NewResponseController(w)
+	writeEvent := func(event, data string) bool {
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data); err != nil {
+			return false
+		}
 		flusher.Flush()
+		return true
 	}
-	writeHB()
+	writeHB := func() bool {
+		cRev, eRev, dRev := s.store.Revisions()
+		data := fmt.Sprintf("{\"camerasRev\":%d,\"layoutRev\":%d,\"eventsRev\":%d,\"daysRev\":%d,\"segmentsRev\":%d,\"startedAtMs\":%d,\"serverTimeMs\":%d}", cRev, s.layoutRev.Load(), eRev, dRev, s.store.SegmentsRev(), s.startedAt.UnixMilli(), time.Now().UnixMilli())
+		return writeEvent("heartbeat", data)
+	}
+	if !writeHB() {
+		return
+	}
+	var rootDone <-chan struct{}
+	if s.rootCtx != nil {
+		rootDone = s.rootCtx.Done()
+	}
 	t := time.NewTicker(25 * time.Second)
 	defer t.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-rootDone:
+			return
 		case msg := <-ch:
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", msg.event, msg.data)
-			flusher.Flush()
+			if !writeEvent(msg.event, msg.data) {
+				return
+			}
 		case <-t.C:
-			writeHB()
+			if !writeHB() {
+				return
+			}
 		}
 	}
 }
@@ -474,7 +509,7 @@ func (s *Server) handleGetDiagnostics(w http.ResponseWriter, _ *http.Request) {
 		},
 		"db": s.store.Diagnostics(), "frameCache": s.frameCache.stats(), "timelineCache": s.tlCache.stats(),
 		"playbackIndex":   s.playback.Stats(),
-		"semaphores":      map[string]any{"frameInUse": len(s.frameSem), "frameCap": cap(s.frameSem), "h264InUse": len(s.h264Sem), "h264Cap": cap(s.h264Sem)},
+		"semaphores":      map[string]any{"frameInUse": len(s.frameSem), "frameCap": cap(s.frameSem)},
 		"motionListeners": motionCount, "sseClients": s.hub.count(), "routes": s.metrics.snapshot(),
 	}
 	if s.g2 != nil {
@@ -809,11 +844,11 @@ func (s *Server) handleGetSystemMetrics(w http.ResponseWriter, r *http.Request) 
 
 	type routeRow struct {
 		Route  string  `json:"route"`
-		Count  int64   `json:"count"`
+		Count  uint64  `json:"count"`
 		P50Ms  float64 `json:"p50Ms"`
 		P95Ms  float64 `json:"p95Ms"`
 		MaxMs  float64 `json:"maxMs"`
-		Errors int64   `json:"errors"`
+		Errors uint64  `json:"errors"`
 	}
 	rawRoutes := s.metrics.snapshot()
 	routes := make([]routeRow, 0, len(rawRoutes))
@@ -822,11 +857,11 @@ func (s *Server) handleGetSystemMetrics(w http.ResponseWriter, r *http.Request) 
 		if !ok {
 			continue
 		}
-		cnt, _ := m["count"].(int64)
+		cnt, _ := m["count"].(uint64)
 		p50, _ := m["p50Ms"].(float64)
 		p95, _ := m["p95Ms"].(float64)
 		mx, _ := m["maxMs"].(float64)
-		errs, _ := m["errors"].(int64)
+		errs, _ := m["errors"].(uint64)
 		routes = append(routes, routeRow{Route: name, Count: cnt, P50Ms: p50, P95Ms: p95, MaxMs: mx, Errors: errs})
 	}
 	sort.Slice(routes, func(i, j int) bool {
@@ -852,7 +887,6 @@ func (s *Server) handleGetSystemMetrics(w http.ResponseWriter, r *http.Request) 
 		rtInfo["go2rtcUptimeSec"] = g2Diag["uptimeSec"]
 		rtInfo["go2rtcRestarts"] = g2Diag["restartCount"]
 		rtInfo["go2rtcState"] = g2Diag["state"]
-		rtInfo["vaapiEncodeSupported"] = g2Diag["vaapiEncodeSupported"]
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -865,7 +899,7 @@ func (s *Server) handleGetSystemMetrics(w http.ResponseWriter, r *http.Request) 
 			"playbackIndex": s.playback.Stats(),
 			"timelineCache": s.tlCache.stats(),
 			"frameCache":    s.frameCache.stats(),
-			"semaphores":    map[string]any{"frameInUse": len(s.frameSem), "frameCap": cap(s.frameSem), "h264InUse": len(s.h264Sem), "h264Cap": cap(s.h264Sem)},
+			"semaphores":    map[string]any{"frameInUse": len(s.frameSem), "frameCap": cap(s.frameSem)},
 		},
 		"routes": routes,
 	})
@@ -979,7 +1013,7 @@ func (s *Server) handleValidateStorage(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &req) {
 		return
 	}
-	writeJSON(w, http.StatusOK, inspectDirStatus(strings.TrimSpace(req.Path), true))
+	writeJSON(w, http.StatusOK, inspectDirStatus(strings.TrimSpace(req.Path), true, false))
 }
 
 func (s *Server) handlePutStorage(w http.ResponseWriter, r *http.Request) {
@@ -1001,7 +1035,7 @@ func (s *Server) handlePutStorage(w http.ResponseWriter, r *http.Request) {
 		saved bool
 	}{{req.RecordingDirectory, &next.RecordingDirectory, "recording", true}, {req.ExportDirectory, &next.ExportDirectory, "export", false}} {
 		if p := strings.TrimSpace(d.raw); p != "" {
-			st := inspectDirStatus(p, true)
+			st := inspectDirStatus(p, true, true)
 			valid, _ := st["valid"].(bool)
 			writable, _ := st["writable"].(bool)
 			if !valid || !writable {
@@ -1064,7 +1098,7 @@ func (s *Server) cachedDirStatus(path string) map[string]any {
 	// Refresh disk capacity every 15s without postponing the minute write check.
 	probedAt := cached.probedAt
 	writeProbe := !ok || time.Since(probedAt) >= time.Minute
-	status := inspectDirStatus(path, writeProbe)
+	status := inspectDirStatus(path, writeProbe, true)
 	if writeProbe {
 		probedAt = time.Now()
 	} else if cached.status["writable"] != true && status["valid"] == true {
@@ -1077,29 +1111,55 @@ func (s *Server) cachedDirStatus(path string) map[string]any {
 	return status
 }
 
-func inspectDirStatus(path string, writeProbe bool) map[string]any {
+func inspectDirStatus(path string, writeProbe, createMissing bool) map[string]any {
 	res := map[string]any{"path": path, "valid": false, "writable": false, "freeGb": 0.0, "totalGb": 0.0, "usedGb": 0.0, "usedPct": 0.0, "fs": "unknown", "lastChecked": "Invalid path"}
 	if path == "" || !filepath.IsAbs(path) {
 		res["error"] = "path must be an absolute directory path"
 		return res
 	}
+	probeDir := filepath.Clean(path)
 	if writeProbe {
-		if err := os.MkdirAll(path, 0o755); err != nil {
-			res["error"], res["lastChecked"] = err.Error(), "Cannot create directory: "+err.Error()
-			return res
+		if createMissing {
+			if err := os.MkdirAll(probeDir, 0o755); err != nil {
+				res["error"], res["lastChecked"] = err.Error(), "Cannot create directory: "+err.Error()
+				return res
+			}
+		} else {
+			cur := probeDir
+			for {
+				st, err := os.Stat(cur)
+				if err == nil {
+					if !st.IsDir() {
+						res["error"], res["lastChecked"] = "path is not a directory", "Path is not a directory"
+						return res
+					}
+					probeDir = cur
+					break
+				}
+				if !os.IsNotExist(err) {
+					res["error"], res["lastChecked"] = err.Error(), "Cannot access directory: "+err.Error()
+					return res
+				}
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					res["error"], res["lastChecked"] = "parent directory does not exist", "Parent directory does not exist"
+					return res
+				}
+				cur = parent
+			}
 		}
-		probe := filepath.Join(path, ".sauron-write-test-"+camnet.RandHex(4))
+		probe := filepath.Join(probeDir, ".sauron-write-test-"+camnet.RandHex(4))
 		err := os.WriteFile(probe, []byte("ok"), 0o644)
 		_ = os.Remove(probe)
 		if err != nil {
 			res["valid"], res["error"], res["lastChecked"] = true, err.Error(), "Read-only directory: "+err.Error()
 			return res
 		}
-	} else if st, err := os.Stat(path); err != nil || !st.IsDir() {
+	} else if st, err := os.Stat(probeDir); err != nil || !st.IsDir() {
 		res["error"] = "directory does not exist"
 		return res
 	}
-	if freeB, totalB, fsName, err := DiskUsage(path); err == nil && totalB > 0 {
+	if freeB, totalB, fsName, err := DiskUsage(probeDir); err == nil && totalB > 0 {
 		gib := float64(1024 * 1024 * 1024)
 		res["freeBytes"], res["totalBytes"] = freeB, totalB
 		res["freeGb"], res["totalGb"], res["usedGb"] = math.Round(float64(freeB)/gib*10)/10, math.Round(float64(totalB)/gib*10)/10, math.Round(float64(totalB-freeB)/gib*10)/10
@@ -1251,7 +1311,19 @@ func (s *Server) prepareNewCamera(ctx context.Context, payload cameraCreatePaylo
 	cam.MainURL = html.UnescapeString(strings.TrimSpace(firstNonEmpty(cam.MainURL, payload.MainStream)))
 	cam.SubURL = html.UnescapeString(strings.TrimSpace(firstNonEmpty(cam.SubURL, payload.SubStream)))
 	cam.Name, cam.IP, cam.MACAddress = strings.TrimSpace(cam.Name), strings.TrimSpace(cam.IP), discovery.NormalizeMAC(cam.MACAddress)
+	cam.SnapshotURL = strings.TrimSpace(cam.SnapshotURL)
 	cam.GridFit, cam.OnvifPort = models.NormalizeGridFit(cam.GridFit), camnet.EffectiveHTTPPort(cam.OnvifPort)
+
+	if cam.IP != "" {
+		if err := camnet.ValidateCameraHost(cam.IP, s.allowLoopbackCameras); err != nil {
+			return cam, http.StatusBadRequest, map[string]any{"error": "invalid camera ip: " + err.Error()}
+		}
+	}
+	if cam.SnapshotURL != "" {
+		if err := camnet.ValidateStreamURL(cam.SnapshotURL, false); err != nil {
+			return cam, http.StatusBadRequest, map[string]any{"error": "invalid snapshotUrl: " + err.Error()}
+		}
+	}
 
 	if cam.IP != "" && (cam.MainURL == "" || strings.HasSuffix(cam.MainURL, ":554/") || strings.HasSuffix(cam.MainURL, ":554")) {
 		pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -1351,7 +1423,18 @@ func (s *Server) handleBulkCreateCameras(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 		if s.rootCtx != nil && !(s.cfg.DisableGo2RTC && s.cfg.DisableRec) {
-			go s.backfillSingleCameraMetadata(s.rootCtx, cam)
+			camCopy := cam
+			go func() {
+				if s.backfillSem != nil {
+					select {
+					case s.backfillSem <- struct{}{}:
+						defer func() { <-s.backfillSem }()
+					case <-s.rootCtx.Done():
+						return
+					}
+				}
+				s.backfillSingleCameraMetadata(s.rootCtx, camCopy)
+			}()
 		}
 		s.sanitizeCameraForAPI(r, &cam)
 		created = append(created, cam)
@@ -1419,7 +1502,20 @@ func (s *Server) handleUpdateCamera(w http.ResponseWriter, r *http.Request) {
 	existing.Location = firstNonEmpty(patch.Location, existing.Location)
 	existing.Brand = firstNonEmpty(patch.Brand, existing.Brand)
 	existing.Model = firstNonEmpty(patch.Model, existing.Model)
-	existing.IP = firstNonEmpty(patch.IP, existing.IP)
+	if ip := strings.TrimSpace(patch.IP); ip != "" {
+		if err := camnet.ValidateCameraHost(ip, s.allowLoopbackCameras); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid camera ip: "+err.Error())
+			return
+		}
+		existing.IP = ip
+	}
+	if snap := strings.TrimSpace(patch.SnapshotURL); snap != "" {
+		if err := camnet.ValidateStreamURL(snap, false); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid snapshotUrl: "+err.Error())
+			return
+		}
+		existing.SnapshotURL = snap
+	}
 	if mac := discovery.NormalizeMAC(patch.MACAddress); mac != "" {
 		existing.MACAddress = mac
 	}
@@ -1659,6 +1755,15 @@ func (s *Server) handleDeleteCamera(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteCamera(id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	s.mu.Lock()
+	delete(s.encoderCaps, id)
+	s.mu.Unlock()
+	if s.motionTracker != nil {
+		s.motionTracker.ForgetCamera(id)
+	}
+	if s.rec != nil {
+		s.rec.ForgetCamera(id)
 	}
 	s.SyncAllCameras()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": id})
@@ -1940,6 +2045,14 @@ func (s *Server) handleDiscoverCameras(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &req) {
 		return
 	}
+	if s.discoverSem != nil {
+		select {
+		case s.discoverSem <- struct{}{}:
+			defer func() { <-s.discoverSem }()
+		case <-r.Context().Done():
+			return
+		}
+	}
 	res, err := discovery.DiscoverWithOptions(r.Context(), s.cfg.Go2RTCAPIURL, req)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -1952,6 +2065,14 @@ func (s *Server) handleProbeIP(w http.ResponseWriter, r *http.Request) {
 	var req struct{ IP, Username, Password string }
 	if !decodeBody(w, r, &req) {
 		return
+	}
+	if s.discoverSem != nil {
+		select {
+		case s.discoverSem <- struct{}{}:
+			defer func() { <-s.discoverSem }()
+		case <-r.Context().Done():
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, discovery.ProbeIP(r.Context(), req.IP, req.Username, req.Password))
 }
@@ -1968,6 +2089,14 @@ func (s *Server) handleTestStream(w http.ResponseWriter, r *http.Request) {
 	if err := camnet.ValidateStreamURL(req.URL, false); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if s.testStreamSem != nil {
+		select {
+		case s.testStreamSem <- struct{}{}:
+			defer func() { <-s.testStreamSem }()
+		case <-r.Context().Done():
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, discovery.TestStream(r.Context(), s.cfg.FFprobeBin, req.URL))
 }
@@ -2053,6 +2182,10 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		if c = strings.TrimSpace(c); c != "" {
 			camIDs = append(camIDs, c)
 		}
+	}
+	if len(camIDs) > 128 {
+		writeErr(w, http.StatusBadRequest, "too many camera IDs (max 128)")
+		return
 	}
 	type segBar struct {
 		id, codec, tier       string
@@ -2219,10 +2352,17 @@ func (s *Server) handlePlayRecording(w http.ResponseWriter, r *http.Request) {
 	}
 	mp4Codec := firstNonEmpty(info.Codec, seg.Codec, "h264")
 	if (strings.EqualFold(r.URL.Query().Get("format"), "h264") || strings.EqualFold(r.URL.Query().Get("transcode"), "h264")) && mp4Codec != "h264" {
-		s.serveProgressiveH264(w, r, resolved, segStartSec, segEndSec, seekOffset, segTier)
+		w.Header().Set("X-Sauron-Codec", mp4Codec)
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{
+			"error":            "This browser or device does not support H.265 (HEVC) playback. Use Safari, Edge, Chrome with HEVC support, or the LG TV / iPhone app.",
+			"codec":            mp4Codec,
+			"unsupportedCodec": true,
+		})
 		return
 	}
 	var content io.ReadSeeker = f
+	modTime := stat.ModTime()
+	isActiveSnap := time.Since(modTime) < 20*time.Second
 	if info.IsFragmented {
 		rng := r.Header.Get("Range")
 		resume := rng != "" && !strings.HasPrefix(rng, "bytes=0-")
@@ -2258,14 +2398,24 @@ func (s *Server) handlePlayRecording(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer prepared.Close()
+		if pst, sErr := prepared.Stat(); sErr == nil {
+			modTime = pst.ModTime()
+		}
+		if path != resolved {
+			isActiveSnap = true
+		}
+		_ = f.Close()
 		content = prepared
 	}
 	if content == nil {
 		content = f
 	}
 	setPlaybackHeaders(w, segStartSec, segEndSec, seekOffset, segStartSec, mp4Codec, segTier)
+	if isActiveSnap {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	w.Header().Set("Accept-Ranges", "bytes")
-	http.ServeContent(w, r, filepath.Base(seg.FilePath), stat.ModTime(), content)
+	http.ServeContent(w, r, filepath.Base(seg.FilePath), modTime, content)
 }
 
 func setPlaybackHeaders(w http.ResponseWriter, startSec, endSec, seekOff, playStart int, codec, tier string) {
@@ -2276,88 +2426,6 @@ func setPlaybackHeaders(w http.ResponseWriter, startSec, endSec, seekOff, playSt
 	w.Header().Set("X-Sauron-Play-Start-Sec", strconv.Itoa(playStart))
 	w.Header().Set("X-Sauron-Codec", codec)
 	w.Header().Set("X-Sauron-Segment-Tier", tier)
-}
-
-func (s *Server) serveProgressiveH264(w http.ResponseWriter, r *http.Request, filePath string, segStartSec, segEndSec, seekOffset int, segTier string) {
-	playStart := segStartSec + seekOffset
-	setPlaybackHeaders(w, segStartSec, segEndSec, 0, playStart, "h264", segTier)
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Sauron-Transcoded", "h264")
-	if r.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	ffmpegPath := s.ffmpegBinary()
-	if _, err := exec.LookPath(ffmpegPath); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, "ffmpeg unavailable for h264 playback fallback")
-		return
-	}
-	select {
-	case s.h264Sem <- struct{}{}:
-		defer func() { <-s.h264Sem }()
-	case <-r.Context().Done():
-		return
-	}
-	defer s.playback.Foreground()()
-	transCtx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error"}
-	useVAAPI := s.g2 != nil && s.g2.SupportsVAAPIEncode() && s.g2.VAAPIDevice() != ""
-	if useVAAPI {
-		w.Header().Set("X-Sauron-Encoder", "h264_vaapi")
-		args = append(args, "-hwaccel", "vaapi", "-hwaccel_device", s.g2.VAAPIDevice(), "-hwaccel_output_format", "vaapi")
-		if seekOffset > 0 {
-			args = append(args, "-ss", strconv.Itoa(seekOffset))
-		}
-		args = append(args, "-i", filePath, "-map", "0:v:0", "-map", "0:a:0?",
-			"-vf", `scale_vaapi=w=min(1280\,iw):h=-2:format=nv12`,
-			"-c:v", "h264_vaapi", "-qp", "24",
-			"-c:a", "copy", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1")
-	} else {
-		w.Header().Set("X-Sauron-Encoder", "libx264")
-		if seekOffset > 0 {
-			args = append(args, "-ss", strconv.Itoa(seekOffset))
-		}
-		args = append(args, "-i", filePath, "-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale='min(1280,iw)':-2",
-			"-c:v", "libx264", "-threads", "2", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "24", "-pix_fmt", "yuv420p",
-			"-c:a", "copy", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1")
-	}
-	cmd := exec.CommandContext(transCtx, ffmpegPath, args...)
-	cmd.Cancel = func() error { return cmd.Process.Kill() }
-	cmd.WaitDelay = time.Second
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := cmd.Start(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-	flusher, canFlush := w.(http.Flusher)
-	bufPtr := copyBufPool.Get().(*[]byte)
-	defer copyBufPool.Put(bufPtr)
-	for {
-		n, rErr := stdout.Read(*bufPtr)
-		if n > 0 {
-			if _, wErr := w.Write((*bufPtr)[:n]); wErr != nil {
-				cancel()
-				break
-			}
-			if canFlush {
-				flusher.Flush()
-			}
-		}
-		if rErr != nil {
-			break
-		}
-	}
-	_ = stdout.Close()
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
-	_ = cmd.Wait()
 }
 
 // --- Events, People & Exports ---
@@ -2406,6 +2474,7 @@ func (s *Server) handleEventThumb(w http.ResponseWriter, r *http.Request) {
 	// A current camera frame would misrepresent a past event. The recording
 	// worker may still publish the real thumbnail after this request.
 	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.WriteString(w, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 216">
 <rect width="384" height="216" fill="#101722"/>
@@ -2560,6 +2629,7 @@ func (s *Server) serveStaticFile(w http.ResponseWriter, r *http.Request, baseDir
 	serve := func(p string) {
 		if strings.HasSuffix(strings.ToLower(p), ".html") {
 			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'")
 		} else {
 			w.Header().Set("Cache-Control", "public, max-age=3600")
 		}

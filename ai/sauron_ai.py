@@ -44,7 +44,10 @@ LOGGER = logging.getLogger("sauron.ai")
 class SimpleRGBImage:
     """Zero-dependency RGB image container used only when NumPy is unavailable."""
     def __init__(self, width: int, height: int, data: bytearray) -> None:
-        self.width, self.height, self.shape = int(width), int(height), (int(height), int(width), 3)
+        w, h = int(width), int(height)
+        if w <= 0 or h <= 0 or w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM:
+            raise ValueError("Image dimensions must be positive and within safety cap")
+        self.width, self.height, self.shape = w, h, (h, w, 3)
         if len(data) != self.width * self.height * 3:
             raise ValueError("RGB buffer size mismatch")
         self.data = data
@@ -62,7 +65,7 @@ class HostHardwareInfo:
     simd: List[str] = field(default_factory=list)
     coral_devices: List[str] = field(default_factory=list)
     has_nvidia: bool = False
-    has_intel_gpu: bool = False
+    has_amd_gpu: bool = False
     has_hailo: bool = False
     is_apple_silicon: bool = False
     can_run_local_ai: bool = False
@@ -72,7 +75,7 @@ class HostHardwareInfo:
         acc = []
         if self.coral_devices: acc.append("coral-edgetpu")
         if self.has_nvidia: acc.append("nvidia-cuda")
-        if self.has_intel_gpu and (set(self.simd) & MODERN_SIMD_FLAGS): acc.append("intel-openvino-igpu")
+        if self.has_amd_gpu: acc.append("amd-rocm")
         if self.has_hailo: acc.append("hailo-npu")
         if self.is_apple_silicon: acc.append("apple-silicon")
         return acc
@@ -81,21 +84,27 @@ class HostHardwareInfo:
         return {
             "arch": self.arch, "cpuCores": self.cpu_cores, "cpuModel": self.cpu_model,
             "simd": list(self.simd), "coralDevices": list(self.coral_devices),
-            "hasNvidia": self.has_nvidia, "hasIntelGpu": self.has_intel_gpu, "hasVaapi": self.has_intel_gpu,
+            "hasNvidia": self.has_nvidia, "hasAmdGpu": self.has_amd_gpu,
             "hasHailo": self.has_hailo, "isAppleSilicon": self.is_apple_silicon,
             "accelerators": self.accelerators(), "canRunLocalAi": self.can_run_local_ai, "reason": self.reason,
         }
 
 
 def _parse_linux_cpuinfo(text: str) -> Tuple[str, List[str]]:
-    model, flags, wanted = "", set(), {"sse4_2", "avx", "avx2", "avx512f", "avx_vnni", "avx512_vnni", "neon", "asimd", "fp16", "asimddp"}
+    model, fallback_proc, flags = "", "", set()
+    wanted = {"sse4_2", "avx", "avx2", "avx512f", "avx_vnni", "avx512_vnni", "neon", "asimd", "fp16", "asimddp"}
     for line in text.splitlines():
-        if ":" not in line: continue
+        if ":" not in line:
+            continue
         k, v = (p.strip() for p in line.split(":", 1))
         kl = k.lower()
-        if not model and kl in ("model name", "hardware", "processor"): model = v
-        if kl in ("flags", "features"): flags.update(tok for tok in v.lower().split() if tok in wanted)
-    return model, sorted(flags)
+        if not model and kl in ("model name", "hardware") and v:
+            model = v
+        elif not fallback_proc and kl == "processor" and v and not v.isdigit():
+            fallback_proc = v
+        if kl in ("flags", "features"):
+            flags.update(tok for tok in v.lower().split() if tok in wanted)
+    return model or fallback_proc, sorted(flags)
 
 
 def _scan_coral_devices(dev_dir: str = "/dev", sys_usb_dir: str = "/sys/bus/usb/devices") -> List[str]:
@@ -117,14 +126,8 @@ def _scan_coral_devices(dev_dir: str = "/dev", sys_usb_dir: str = "/sys/bus/usb/
     return devices
 
 
-def _detect_intel_igpu(dev_dir: str = "/dev", sys_drm_dir: str = "/sys/class/drm") -> bool:
-    try:
-        for node in sorted(glob.glob(os.path.join(dev_dir, "dri", "renderD*"))):
-            vf = os.path.join(sys_drm_dir, os.path.basename(node), "device", "vendor")
-            if not os.path.isfile(vf) or Path(vf).read_text(encoding="utf-8", errors="ignore").strip().lower() == "0x8086":
-                return True
-    except OSError: pass
-    return False
+def _detect_amd_rocm_hardware(dev_dir: str = "/dev", which_fn: Callable[[str], Optional[str]] = shutil.which) -> bool:
+    return os.path.exists(os.path.join(dev_dir, "kfd")) or bool(which_fn("rocm-smi"))
 
 
 def _detect_nvidia_hardware(dev_dir: str = "/dev", which_fn: Callable[[str], Optional[str]] = shutil.which, lib_probe: Optional[Callable[[str], bool]] = None) -> bool:
@@ -138,7 +141,7 @@ def _detect_nvidia_hardware(dev_dir: str = "/dev", which_fn: Callable[[str], Opt
 
 def probe_host_hardware(
     env: Optional[Dict[str, str]] = None, proc_cpuinfo_path: str = "/proc/cpuinfo", dev_dir: str = "/dev",
-    sys_usb_dir: str = "/sys/bus/usb/devices", sys_drm_dir: str = "/sys/class/drm",
+    sys_usb_dir: str = "/sys/bus/usb/devices",
     platform_system: Optional[str] = None, platform_machine: Optional[str] = None, cpu_count: Optional[int] = None,
     which_fn: Callable[[str], Optional[str]] = shutil.which, lib_probe: Optional[Callable[[str], bool]] = None,
 ) -> HostHardwareInfo:
@@ -153,15 +156,17 @@ def probe_host_hardware(
     elif sys_name == "darwin" and arch in ("arm64", "aarch64"):
         simd = ["neon", "asimd"]
 
-    coral, has_nv, has_igpu = _scan_coral_devices(dev_dir, sys_usb_dir), _detect_nvidia_hardware(dev_dir, which_fn, lib_probe), _detect_intel_igpu(dev_dir, sys_drm_dir)
+    coral = _scan_coral_devices(dev_dir, sys_usb_dir)
+    has_nv = _detect_nvidia_hardware(dev_dir, which_fn, lib_probe)
+    has_amd = _detect_amd_rocm_hardware(dev_dir, which_fn)
     has_hailo, is_apple, modern_simd = bool(glob.glob(os.path.join(dev_dir, "hailo*"))), (sys_name == "darwin" and arch in ("arm64", "aarch64")), sorted(set(simd) & MODERN_SIMD_FLAGS)
     en, force = env_map.get("SAURON_AI_ENABLE", "").strip().lower(), env_map.get("SAURON_AI_FORCE_ENABLE", "").strip().lower()
     if en in ("0", "false", "no", "off"): can_run, reason = False, "Disabled via SAURON_AI_ENABLE=0"
     elif force in ("1", "true", "yes", "on"): can_run, reason = True, "Explicitly enabled via SAURON_AI_FORCE_ENABLE=1"
-    elif coral or has_nv or has_hailo or is_apple or (has_igpu and modern_simd): can_run, reason = True, "Dedicated local AI accelerator detected"
+    elif coral or has_nv or has_amd or has_hailo or is_apple: can_run, reason = True, "Dedicated local AI accelerator detected"
     elif modern_simd and cores >= 2: can_run, reason = True, f"Modern CPU SIMD ({','.join(modern_simd)}) with {cores} cores"
     else: can_run, reason = False, f"Low-power or pre-AVX2 host ({arch}, cores={cores}, simd={simd or ['none']}); entering lightweight standby"
-    return HostHardwareInfo(arch, cores, cpu_model, simd, coral, has_nv, has_igpu, has_hailo, is_apple, can_run, reason)
+    return HostHardwareInfo(arch, cores, cpu_model, simd, coral, has_nv, has_amd, has_hailo, is_apple, can_run, reason)
 
 
 # --- Image Decoding (Decompression-Bomb Safe) & Privacy Mask Pre-Gate ---
@@ -169,18 +174,16 @@ def probe_host_hardware(
 def decode_image_bytes(raw_bytes: bytes) -> Any:
     if not raw_bytes or len(raw_bytes) < 4:
         raise ValueError("Empty or truncated image payload")
-    if cv2 is not None and np is not None:
-        bgr = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if bgr is not None and bgr.size > 0:
-            if bgr.shape[0] > MAX_IMAGE_DIM or bgr.shape[1] > MAX_IMAGE_DIM:
-                raise ValueError("Image dimensions exceed 8192px safety cap")
-            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     if Image is not None:
         try:
-            with Image.open(io.BytesIO(raw_bytes)) as img:
+            with Image.open(io.BytesIO(raw_bytes), formats=("JPEG", "PNG", "WEBP", "PPM")) as img:
                 w, h = img.size  # Validate header dims BEFORE decode (blocks decompression bomb OOM!)
                 if w <= 0 or h <= 0 or w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM:
-                    raise ValueError("Image dimensions exceed 8192px safety cap")
+                    raise ValueError(f"Image dimensions exceed {MAX_IMAGE_DIM}px safety cap")
+                if cv2 is not None and np is not None:
+                    bgr = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if bgr is not None and bgr.size > 0 and bgr.shape[0] <= MAX_IMAGE_DIM and bgr.shape[1] <= MAX_IMAGE_DIM:
+                        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                 rgb = img.convert("RGB")
                 return np.asarray(rgb, dtype=np.uint8).copy() if np is not None else SimpleRGBImage(w, h, bytearray(rgb.tobytes()))
         except ValueError: raise
@@ -188,6 +191,12 @@ def decode_image_bytes(raw_bytes: bytes) -> Any:
             if not raw_bytes.startswith(b"P6"): raise ValueError(f"Failed to decode image bytes: {exc}") from exc
     if raw_bytes.startswith(b"P6"):
         return _decode_ppm_p6(raw_bytes)
+    if cv2 is not None and np is not None:
+        bgr = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if bgr is not None and bgr.size > 0:
+            if bgr.shape[0] > MAX_IMAGE_DIM or bgr.shape[1] > MAX_IMAGE_DIM:
+                raise ValueError(f"Image dimensions exceed {MAX_IMAGE_DIM}px safety cap")
+            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     raise ValueError("No image decoder available (install Pillow or opencv-python-headless)")
 
 
@@ -210,7 +219,25 @@ def _decode_ppm_p6(raw: bytes) -> Any:
     return np.frombuffer(payload, dtype=np.uint8).reshape((h, w, 3)).copy() if np is not None else SimpleRGBImage(w, h, bytearray(payload))
 
 
-def _clamp_pct(v: Any) -> float: return max(0.0, min(100.0, float(v)))
+def _parse_finite_float(val: Any, default: Optional[float] = None, lo: Optional[float] = None, hi: Optional[float] = None) -> float:
+    if val is None or val == "":
+        if default is not None:
+            return default
+        raise ValueError("Missing numeric value")
+    if isinstance(val, bool):
+        raise ValueError("Boolean is not a valid number")
+    x = float(val)
+    if not math.isfinite(x):
+        raise ValueError("Non-finite numeric value is not permitted")
+    if lo is not None:
+        x = max(lo, x)
+    if hi is not None:
+        x = min(hi, x)
+    return x
+
+
+def _clamp_pct(v: Any) -> float:
+    return _parse_finite_float(v, lo=0.0, hi=100.0)
 
 
 def _parse_single_polygon(poly: Any) -> List[Tuple[float, float]]:
@@ -374,7 +401,7 @@ def filter_detections(detections: Sequence[Dict[str, Any]], privacy_mask: Any, w
 # --- Face Embedding & Cosine Similarity ---
 
 def l2_normalize(vector: Sequence[float]) -> List[float]:
-    vals = [float(v) for v in vector]
+    vals = [_parse_finite_float(v) for v in vector]
     norm = math.sqrt(sum(v * v for v in vals))
     return [0.0] * len(vals) if norm <= 1e-12 else [round(v / norm, 6) for v in vals]
 
@@ -383,10 +410,16 @@ def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     if not vec_a or not vec_b or len(vec_a) != len(vec_b): return 0.0
     if np is not None:
         a, b = np.asarray(vec_a, dtype=np.float64), np.asarray(vec_b, dtype=np.float64)
+        if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+            return 0.0
         denom = float(np.linalg.norm(a) * np.linalg.norm(b))
         return 0.0 if denom <= 1e-12 else max(-1.0, min(1.0, float(np.dot(a, b) / denom)))
-    dot = sum(float(x) * float(y) for x, y in zip(vec_a, vec_b))
-    denom = math.sqrt(sum(float(x) ** 2 for x in vec_a)) * math.sqrt(sum(float(y) ** 2 for y in vec_b))
+    a_vals = [float(x) for x in vec_a]
+    b_vals = [float(y) for y in vec_b]
+    if not (all(math.isfinite(x) for x in a_vals) and all(math.isfinite(y) for y in b_vals)):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a_vals, b_vals))
+    denom = math.sqrt(sum(x ** 2 for x in a_vals)) * math.sqrt(sum(y ** 2 for y in b_vals))
     return 0.0 if denom <= 1e-12 else max(-1.0, min(1.0, dot / denom))
 
 
@@ -483,18 +516,23 @@ def _decode_yolo_output(raw_out: Any, in_w: int, in_h: int, conf_t: float, prov:
     parsed: List[Tuple[float, float, float, float, float, int]] = []
     if arr.shape[1] == 6:
         for r in arr:
-            sc, cid = float(r[4]), int(round(float(r[5])))
-            if sc < conf_t or cid not in cmap: continue
+            sc = float(r[4])
+            if not math.isfinite(sc) or sc < conf_t or not math.isfinite(float(r[5])): continue
+            cid = int(round(float(r[5])))
+            if cid not in cmap: continue
             x1, y1, x2, y2 = (float(r[i]) for i in range(4))
+            if not all(math.isfinite(v) for v in (x1, y1, x2, y2)): continue
             if max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.5: x1, x2, y1, y2 = x1 * in_w, x2 * in_w, y1 * in_h, y2 * in_h
             parsed.append((x1, y1, x2, y2, sc, cid))
     else:
         mat = arr.T if 5 <= arr.shape[0] < arr.shape[1] else arr
         if mat.shape[1] < 5: return []
         for r in mat:
-            cid, sc = int(np.argmax(r[4:])), float(r[4 + int(np.argmax(r[4:]))])
-            if sc < conf_t or cid not in cmap: continue
+            cid = int(np.argmax(r[4:]))
+            sc = float(r[4 + cid])
+            if not math.isfinite(sc) or sc < conf_t or cid not in cmap: continue
             cx, cy, bw, bh = (float(r[i]) for i in range(4))
+            if not all(math.isfinite(v) for v in (cx, cy, bw, bh)): continue
             if max(abs(cx), abs(cy), abs(bw), abs(bh)) <= 1.5: cx, bw, cy, bh = cx * in_w, bw * in_w, cy * in_h, bh * in_h
             parsed.append((cx - bw * 0.5, cy - bh * 0.5, cx + bw * 0.5, cy + bh * 0.5, sc, cid))
         parsed = _nms_boxes(parsed)
@@ -545,7 +583,8 @@ class CoralEdgeTPUBackend(BaseDetectorBackend):
         det_model = _find_model_file(models_dir, CORAL_DETECTOR_CANDIDATES)
         if det_model is None: raise FileNotFoundError("No Edge TPU .tflite detector model found")
         lib = "edgetpu.dll" if sys.platform == "win32" else ("libedgetpu.1.dylib" if sys.platform == "darwin" else "libedgetpu.so.1")
-        mk_del = lambda dev: load_delegate_fn(lib, {"device": dev}) if dev else load_delegate_fn(lib)
+        def mk_del(dev: Optional[str]) -> Any:
+            return load_delegate_fn(lib, {"device": dev}) if dev else load_delegate_fn(lib)
         tpu0, tpu1 = (coral_devices[0] if coral_devices else None), (coral_devices[1] if len(coral_devices) > 1 else (coral_devices[0] if coral_devices else None))
         self._det_interp = interpreter_cls(model_path=str(det_model), experimental_delegates=[mk_del(tpu0)])
         self._det_interp.allocate_tensors()
@@ -755,13 +794,14 @@ def select_best_provider_plan(hw: HostHardwareInfo, has_litert: bool, has_coral_
     if hw.coral_devices and has_litert and has_coral_models: avail.append("coral-edgetpu")
     if hw.has_nvidia and "TensorrtExecutionProvider" in ort_set and has_onnx_models: avail.append("nvidia-tensorrt")
     if hw.has_nvidia and "CUDAExecutionProvider" in ort_set and has_onnx_models: avail.append("nvidia-cuda")
+    if hw.has_amd_gpu and "ROCMExecutionProvider" in ort_set and has_onnx_models: avail.append("amd-rocm")
     if "OpenVINOExecutionProvider" in ort_set and has_onnx_models: avail.append("intel-openvino")
     if "CPUExecutionProvider" in ort_set and has_onnx_models: avail.append("cpu-onnx")
     if has_opencv and has_numpy: avail.append("opencv-motion")
     if has_numpy: avail.append("numpy-motion")
     if not avail: return "standby", ["standby"]
     if pref != "auto":
-        aliases = {"coral": "coral-edgetpu", "edgetpu": "coral-edgetpu", "tensorrt": "nvidia-tensorrt", "cuda": "nvidia-cuda", "nvidia": "nvidia-tensorrt" if "nvidia-tensorrt" in avail else "nvidia-cuda", "openvino": "intel-openvino", "cpu": "cpu-onnx", "onnx": "cpu-onnx", "opencv": "opencv-motion", "motion": "opencv-motion" if "opencv-motion" in avail else "numpy-motion", "numpy": "numpy-motion"}
+        aliases = {"coral": "coral-edgetpu", "edgetpu": "coral-edgetpu", "tensorrt": "nvidia-tensorrt", "cuda": "nvidia-cuda", "nvidia": "nvidia-tensorrt" if "nvidia-tensorrt" in avail else "nvidia-cuda", "rocm": "amd-rocm", "amd": "amd-rocm", "openvino": "intel-openvino", "cpu": "cpu-onnx", "onnx": "cpu-onnx", "opencv": "opencv-motion", "motion": "opencv-motion" if "opencv-motion" in avail else "numpy-motion", "numpy": "numpy-motion"}
         if (tgt := aliases.get(pref, pref)) in avail: return tgt, avail
     return avail[0], avail
 
@@ -772,8 +812,12 @@ class LocalAIEngine:
         self.models_dir = Path(models_dir or self._env.get("SAURON_MODELS_DIR", "/data/models"))
         self.hw = hw if hw is not None else probe_host_hardware(env=self._env)
         self._import_fn, self.available_providers, self.backend = import_fn, [], StandbyBackend("Initializing")
-        self._infer_sem, self._req_count = threading.Semaphore(2), 0
+        self._infer_sem, self._req_lock, self._req_count = threading.Semaphore(2), threading.Lock(), 0
         self._init_backend()
+
+    def _inc_requests(self) -> None:
+        with self._req_lock:
+            self._req_count += 1
 
     def _init_backend(self) -> None:
         pref = self._env.get("SAURON_AI_PROVIDER", "auto").strip().lower()
@@ -792,7 +836,8 @@ class LocalAIEngine:
         ort_map: Dict[str, List[Any]] = {
             "nvidia-tensorrt": [("TensorrtExecutionProvider", {"trt_fp16_enable": True}), "CUDAExecutionProvider", "CPUExecutionProvider"],
             "nvidia-cuda": ["CUDAExecutionProvider", "CPUExecutionProvider"],
-            "intel-openvino": [("OpenVINOExecutionProvider", {"device_type": "GPU" if self.hw.has_intel_gpu else "CPU"}), "CPUExecutionProvider"],
+            "amd-rocm": ["ROCMExecutionProvider", "CPUExecutionProvider"],
+            "intel-openvino": [("OpenVINOExecutionProvider", {"device_type": "CPU"}), "CPUExecutionProvider"],
             "cpu-onnx": ["CPUExecutionProvider"],
         }
         for cand in [sel] + [p for p in avail if p != sel]:
@@ -806,29 +851,34 @@ class LocalAIEngine:
         self.backend = StandbyBackend("All providers fell back to standby")
 
     def health(self) -> Dict[str, Any]:
-        return {"ok": True, "provider": self.backend.provider, "modelsLoaded": list(self.backend.models_loaded), "ready": bool(self.backend.ready), "standby": bool(self.backend.standby), "availableProviders": list(self.available_providers), "hardware": self.hw.to_dict(), "requestsServed": self._req_count, "version": __version__}
+        with self._req_lock:
+            reqs_served = self._req_count
+        return {"ok": True, "provider": self.backend.provider, "modelsLoaded": list(self.backend.models_loaded), "ready": bool(self.backend.ready), "standby": bool(self.backend.standby), "availableProviders": list(self.available_providers), "hardware": self.hw.to_dict(), "requestsServed": reqs_served, "version": __version__}
 
     def detect_image(self, image_bytes: bytes, privacy_masks: Any = None, detection_zones: Any = None, classes: Optional[Iterable[str]] = None, camera_id: Optional[str] = None, confidence_threshold: float = 0.35) -> Dict[str, Any]:
-        self._req_count += 1
+        self._inc_requests()
+        norm_polys = normalize_polygons(privacy_masks)
         if self.backend.standby:
-            return {"detections": [], "maskedOutCount": 0, "maskedPixels": 0, "privacyMaskApplied": bool(normalize_polygons(privacy_masks)), "provider": self.backend.provider, "standby": True, "inferMs": 0.0}
+            return {"detections": [], "maskedOutCount": 0, "maskedPixels": 0, "privacyMaskApplied": bool(norm_polys), "provider": self.backend.provider, "standby": True, "inferMs": 0.0}
+        conf_t = _parse_finite_float(confidence_threshold, default=0.35, lo=0.0, hi=1.0)
         with self._infer_sem:
             frame = decode_image_bytes(image_bytes)
             h, w = int(frame.shape[0]), int(frame.shape[1])
-            # A decoded frame belongs to this request. Avoid a second RGB buffer
-            # and an all-false full-resolution mask when no polygons were supplied.
             pmask, mpix = None, 0
-            if privacy_masks:
-                frame, pmask, mpix = apply_privacy_masks(frame, privacy_masks)
-            raw_dets, ms = self.backend.detect(frame, pmask, camera_id, float(confidence_threshold))
+            if norm_polys:
+                frame, pmask, mpix = apply_privacy_masks(frame, norm_polys)
+            raw_dets, ms = self.backend.detect(frame, pmask, camera_id, conf_t)
             req_cls = {str(c).strip().lower() for c in classes if str(c).strip()} if classes else None
             kept, mo, zf = filter_detections(raw_dets, pmask, w, h, normalize_detection_zones(detection_zones), req_cls)
         return {"detections": kept, "maskedOutCount": mo, "zoneFilteredCount": zf, "maskedPixels": mpix, "privacyMaskApplied": mpix > 0, "provider": self.backend.provider, "inferMs": round(ms, 2), "width": w, "height": h}
 
     def embed_face_image(self, image_bytes: bytes, vault: Any = None, threshold: float = 0.55) -> Dict[str, Any]:
-        self._req_count += 1
+        self._inc_requests()
+        if self.backend.standby:
+            return {"ok": False, "standby": True, "provider": self.backend.provider, "error": "AI worker is in standby mode"}
+        thresh = _parse_finite_float(threshold, default=0.55, lo=-1.0, hi=1.0)
         with self._infer_sem: emb, model, ms = self.backend.embed_face(decode_image_bytes(image_bytes))
-        mr = match_face_vault(emb, vault or [], float(threshold))
+        mr = match_face_vault(emb, vault or [], thresh)
         return {"ok": True, "embedding": emb, "dimensions": len(emb), "normalized": True, "provider": self.backend.provider, "model": model, "inferMs": round(ms, 2), "match": mr["match"], "matches": mr["matches"]}
 
 
@@ -854,7 +904,9 @@ def _extract_image_and_config(headers: Any, query: Dict[str, List[str]], body: b
     if "multipart/form-data" in ctl:
         msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(f"Content-Type: {ct}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + body)
         if msg.is_multipart():
-            for part in msg.iter_parts():
+            for idx, part in enumerate(msg.iter_parts()):
+                if idx >= 32:
+                    raise ValueError("Multipart request exceeds maximum of 32 parts")
                 key, pl = str(part.get_param("name", header="content-disposition") or "").strip().lower(), part.get_payload(decode=True) or b""
                 if part.get_filename() or key in ("image", "frame", "file", "jpeg", "photo"):
                     if img is None and pl: img = pl
@@ -870,24 +922,67 @@ def _extract_image_and_config(headers: Any, query: Dict[str, List[str]], body: b
     return img, cfg
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with bounded concurrent worker threads."""
+    daemon_threads = True
+    request_queue_size = 32
+    max_workers = 16
+
+    def __init__(self, server_address: Tuple[str, int], handler_cls: type[BaseHTTPRequestHandler]) -> None:
+        self._conn_sem = threading.Semaphore(self.max_workers)
+        super().__init__(server_address, handler_cls)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        self._conn_sem.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+
 def make_request_handler(engine: LocalAIEngine) -> type[BaseHTTPRequestHandler]:
     class SauronAIHandler(BaseHTTPRequestHandler):
         protocol_version, timeout = "HTTP/1.1", 30
         def log_message(self, fmt: str, *args: Any) -> None: LOGGER.debug("%s - %s", self.address_string(), fmt % args)
         def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
-            data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            data = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
         def _read_body(self) -> Optional[bytes]:
+            if self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                self._send_json(HTTPStatus.LENGTH_REQUIRED, {"ok": False, "error": "Content-Length is required (chunked transfer unsupported)"})
+                return None
             if (raw_len := self.headers.get("Content-Length")) is None: return b""
             try: n = int(raw_len)
-            except ValueError: self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"}); return None
-            if n < 0 or n > MAX_REQUEST_BYTES: self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": f"Payload exceeds {MAX_REQUEST_BYTES} byte limit"}); return None
-            return self.rfile.read(n) if n > 0 else b""
+            except ValueError:
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"})
+                return None
+            if n < 0 or n > MAX_REQUEST_BYTES:
+                self.close_connection = True
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": f"Payload exceeds {MAX_REQUEST_BYTES} byte limit"})
+                return None
+            if n == 0:
+                return b""
+            data = self.rfile.read(n)
+            if len(data) != n:
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Truncated request body"})
+                return None
+            return data
         def do_GET(self) -> None:
             if urllib.parse.urlsplit(self.path).path in ("/health", "/healthz", "/"): self._send_json(HTTPStatus.OK, engine.health())
             else: self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
@@ -902,27 +997,34 @@ def make_request_handler(engine: LocalAIEngine) -> type[BaseHTTPRequestHandler]:
                     raw_cls = _parse_json_maybe(cfg.get("classes"))
                     cls = [str(c).strip().lower() for c in raw_cls if str(c).strip()] if isinstance(raw_cls, list) else ([c.strip().lower() for c in raw_cls.split(",") if c.strip()] if isinstance(raw_cls, str) else None)
                     cid = cfg.get("camera_id", cfg.get("cameraId"))
-                    self._send_json(HTTPStatus.OK, engine.detect_image(img or b"", cfg.get("privacy_masks", cfg.get("privacyMasks")), cfg.get("detection_zones", cfg.get("detectionZones")), cls or None, str(cid) if cid is not None else None, float(cfg.get("confidence_threshold", cfg.get("confidenceThreshold", 0.35)) or 0.35)))
+                    raw_conf = cfg.get("confidence_threshold") if "confidence_threshold" in cfg else cfg.get("confidenceThreshold")
+                    conf = _parse_finite_float(raw_conf, default=0.35, lo=0.0, hi=1.0)
+                    self._send_json(HTTPStatus.OK, engine.detect_image(img or b"", cfg.get("privacy_masks", cfg.get("privacyMasks")), cfg.get("detection_zones", cfg.get("detectionZones")), cls or None, str(cid) if cid is not None else None, conf))
                 elif parsed.path == "/embed-face":
+                    if engine.backend.standby:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "standby": True, "provider": engine.backend.provider, "error": "AI worker is in standby mode"})
+                        return
                     img, cfg = _extract_image_and_config(self.headers, query, body)
                     if not img: self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing face image payload"}); return
                     vault = cfg.get("vault") or cfg.get("known_faces") or cfg.get("knownFaces") or cfg.get("faces")
-                    self._send_json(HTTPStatus.OK, engine.embed_face_image(img, vault, float(cfg.get("threshold", 0.55) or 0.55)))
+                    thresh = _parse_finite_float(cfg.get("threshold"), default=0.55, lo=-1.0, hi=1.0)
+                    self._send_json(HTTPStatus.OK, engine.embed_face_image(img, vault, thresh))
                 elif parsed.path == "/match-face":
                     pl = _parse_json_maybe(body)
                     if not isinstance(pl, dict) or not isinstance(pl.get("embedding"), list): self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "JSON body must include 'embedding' list"}); return
+                    emb = [_parse_finite_float(v) for v in pl["embedding"]]
                     vault = pl.get("vault") or pl.get("known_faces") or pl.get("knownFaces") or pl.get("faces") or []
-                    self._send_json(HTTPStatus.OK, {"ok": True, **match_face_vault(pl["embedding"], vault, float(pl.get("threshold", 0.55)))})
+                    thresh = _parse_finite_float(pl.get("threshold"), default=0.55, lo=-1.0, hi=1.0)
+                    self._send_json(HTTPStatus.OK, {"ok": True, **match_face_vault(emb, vault, thresh)})
                 else: self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
-            except ValueError as exc: self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            except (ValueError, TypeError) as exc: self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             except Exception: LOGGER.exception("Unhandled %s error", parsed.path); self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "Internal worker error"})
     return SauronAIHandler
 
 
-def create_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, engine: Optional[LocalAIEngine] = None) -> Tuple[ThreadingHTTPServer, LocalAIEngine]:
+def create_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, engine: Optional[LocalAIEngine] = None) -> Tuple[BoundedThreadingHTTPServer, LocalAIEngine]:
     eng = engine if engine is not None else LocalAIEngine()
-    srv = ThreadingHTTPServer((host, port), make_request_handler(eng))
-    srv.daemon_threads = True
+    srv = BoundedThreadingHTTPServer((host, port), make_request_handler(eng))
     return srv, eng
 
 
@@ -934,12 +1036,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--log-level", default=os.environ.get("SAURON_AI_LOG_LEVEL", "INFO"))
     args = ap.parse_args(argv)
     logging.basicConfig(level=getattr(logging, str(args.log_level).upper(), logging.INFO), format="%(asctime)s [sauron-ai] %(levelname)s %(message)s")
+    if args.host not in ("127.0.0.1", "::1", "localhost"):
+        LOGGER.warning("Binding AI worker to non-loopback address %s; ensure network firewall/isolation is in place", args.host)
     srv, eng = create_server(args.host, args.port, LocalAIEngine(models_dir=args.models_dir))
     h = eng.health()
     LOGGER.info("Listening on http://%s:%d | provider=%s | ready=%s | models=%s", args.host, args.port, h["provider"], h["ready"], h["modelsLoaded"])
+    stopping = threading.Event()
+    def _handle_signal(_sig: int, _frame: Any) -> None:
+        if not stopping.is_set():
+            stopping.set()
+            threading.Thread(target=srv.shutdown, daemon=True).start()
     for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
         if sig is not None:
-            try: signal.signal(sig, lambda _s, _f: threading.Thread(target=srv.shutdown, daemon=True).start())
+            try: signal.signal(sig, _handle_signal)
             except Exception: pass
     try: srv.serve_forever(poll_interval=0.25)
     finally: srv.server_close()

@@ -319,17 +319,19 @@ test("TV suspension survives seek completion and does not override a manual paus
   ctrl.destroy();
 });
 
-test("TV delayed H.264 fallback uses the newest in-segment seek", () => {
+test("TV reports unsupported HEVC codec cleanly without H.264 transcoding fallback", () => {
   const { api, video, requests, tick } = player(true);
-  const ctrl = api.createPlaybackPlayer({ videoEl: video, camId: "a" });
+  const errors = [];
+  const ctrl = api.createPlaybackPlayer({ videoEl: video, camId: "a", onError: (msg) => errors.push(msg) });
   ctrl.loadAt("2026-01-01", 100, 1, true);
-  requests[0].finish(200, { "X-Sauron-Segment-Start-Sec": "0", "X-Sauron-Segment-End-Sec": "300" });
+  requests[0].finish(200, { "X-Sauron-Segment-Start-Sec": "0", "X-Sauron-Segment-End-Sec": "300", "X-Sauron-Codec": "hevc" });
   video.videoWidth = 0;
   video.onloadeddata();
-  ctrl.loadAt("2026-01-01", 236, 1, true);
   tick(350);
   assert.equal(requests.length, 1);
-  assert.match(video.src, /&sec=236&tier=main&format=h264/);
+  assert.doesNotMatch(video.src || "", /format=h264/);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /H\.265.*not supported/i);
   ctrl.destroy();
 });
 
@@ -484,6 +486,21 @@ test("switching cameras before decoding releases all media listeners, timers and
   for (const type of ["loadeddata", "playing", "canplay", "resize"]) assert.equal(getEventListeners(video, type).length, 0);
   assert.ok(sockets.every(s => s.closed && !s.onmessage));
   assert.equal(api.getAllStats().length, 0);
+  assert.equal(timers.size, 0);
+});
+
+test("desktop playback reports unsupported HEVC cleanly without H.264 transcoding fallback", () => {
+  const states = [];
+  const { api, video, timers } = player(false, { MediaSource: null });
+  const ctrl = api.attachPlayback(video, {
+    camId: "a", dateIso: "2026-01-01", startSec: 120,
+    findSegment: () => ({ startSec: 0, endSec: 300, tier: "main", codec: "hevc" }),
+    onState: (status, label) => states.push({ status, label }),
+  });
+  assert.equal(video.src, undefined);
+  assert.equal(ctrl.getStats().status, "unsupported");
+  assert.ok(states.some((s) => s.status === "unsupported" && /H\.265.*not supported/i.test(s.label)));
+  ctrl.destroy();
   assert.equal(timers.size, 0);
 });
 

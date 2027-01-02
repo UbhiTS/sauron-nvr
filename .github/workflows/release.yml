@@ -41,8 +41,14 @@ jobs:
         id: version
         env:
           DRY_RUN: ${{ inputs.dry_run }}
+          GITHUB_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Production releases must be dispatched from refs/heads/main (got ${GITHUB_REF}). Use dry_run=true on feature branches."
+            exit 1
+          fi
+
           python3 scripts/release.py
 
           ver="$(grep -oE 'const ServerVersion = "v[0-9]+\.[0-9]+\.[0-9]+"' server/internal/api/server.go | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
@@ -83,11 +89,11 @@ jobs:
           go-version: "1.27"
           cache-dependency-path: server/go.sum
 
-      - name: Go vet and unit tests
+      - name: Go vet and race unit tests
         working-directory: server
         run: |
           go vet ./...
-          go test -count=1 ./...
+          go test -race -count=1 ./...
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -97,7 +103,7 @@ jobs:
       - name: Python AI worker unit tests
         run: |
           python -m pip install --upgrade pip
-          python -m pip install numpy pillow
+          python -m pip install -r ai/requirements.txt
           python -m unittest discover -s ai -v
 
       - name: Set up Node.js
@@ -105,8 +111,21 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Web & TV player unit tests
-        run: node --test tests/player.test.cjs
+      - name: Web, TV ES5 & Playwright browser tests
+        run: |
+          set -euo pipefail
+          npm install --prefix tmp/local --no-save --no-package-lock playwright@1.65.1 acorn@8.19.0
+          node tmp/local/node_modules/playwright/cli.js install --with-deps chromium
+          export NODE_PATH="$PWD/tmp/local/node_modules"
+          node -e '
+            const fs = require("fs");
+            const acorn = require("acorn");
+            for (const f of ["tv-webos/tv-app.js", "tv-webos/tv-stream-player.js", "tv-webos/webOSTV.js"]) {
+              acorn.parse(fs.readFileSync(f, "utf8"), { ecmaVersion: 5 });
+              console.log("ES5 OK:", f);
+            }
+          '
+          node --test tests/*.cjs
 
   smoke:
     name: Build, scan & boot-test container
@@ -121,26 +140,61 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build runtime image (linux/amd64 smoke)
+      - name: Build lean core image (linux/amd64 smoke)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
           context: .
+          target: core
           platforms: linux/amd64
           load: true
           tags: sauron-nvr:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-      - name: Verify bundled binaries and Intel VAAPI drivers
+      - name: Build optional AI image (linux/amd64 verification)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          target: ai
+          platforms: linux/amd64
+          load: true
+          tags: sauron-nvr:smoke-ai
+          cache-from: type=gha
+
+      - name: Verify lean core image contents, FFmpeg codecs & image size
         run: |
+          set -euo pipefail
+          docker images sauron-nvr:smoke --format "Core image size: {{.Size}}"
+          docker images sauron-nvr:smoke-ai --format "AI image size: {{.Size}}"
           docker run --rm --entrypoint /bin/sh sauron-nvr:smoke -ec '
             test -x /usr/local/bin/sauron-nvr
             /usr/local/bin/go2rtc --version
-            ffmpeg -version | head -n 1
-            test -f /usr/lib/x86_64-linux-gnu/dri/i965_drv_video.so
-            test -f /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so
+            ffmpeg -version | head -n 2
+            ffprobe -version | head -n 1
+            # Confirm minimal FFmpeg can decode rawvideo and encode MJPEG + AAC + libopus
+            ffmpeg -hide_banner -loglevel error -f rawvideo -pix_fmt yuv420p -s 64x64 -r 1 -i /dev/zero -frames:v 1 -f image2pipe -vcodec mjpeg - | head -c 2 | od -An -tx1 | grep -q "ff d8"
+            ffmpeg -hide_banner -encoders | grep -q " libopus "
+            ffmpeg -hide_banner -encoders | grep -q " aac "
+            ffmpeg -hide_banner -decoders | grep -q " hevc "
+            ffmpeg -hide_banner -decoders | grep -q " h264 "
+            ffmpeg -hide_banner -protocols | grep -q " tls"
+            # Confirm lean core hygiene: no VAAPI drivers, no curl, no python3, no bundled IPK
+            test ! -e /usr/lib/x86_64-linux-gnu/dri/i965_drv_video.so
+            test ! -e /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so
+            test ! -e /app/tv-webos/dist
+            ! command -v curl >/dev/null 2>&1
+            ! command -v python3 >/dev/null 2>&1
             test -f /app/web/index.html
             test -f /app/tv-webos/index.html
+          '
+          docker run --rm --entrypoint /bin/sh sauron-nvr:smoke-ai -ec '
+            test -f /app/ai/sauron_ai.py
+            test ! -e /app/ai/test_sauron_ai.py
+            python3 -c "import numpy, PIL; print(\"AI deps OK:\", numpy.__version__)"
           '
 
       - name: Trivy security scan (block secrets, report CVEs)
@@ -161,13 +215,14 @@ jobs:
           docker run -d --name sauron-smoke \
             --security-opt no-new-privileges:true \
             --pids-limit 1024 \
+            -p 127.0.0.1:18090:8090 \
             -e SAURON_PORT=8090 \
             -v "$RUNNER_TEMP/smoke/config:/config" \
             -v "$RUNNER_TEMP/smoke/data:/data" \
             -v "$RUNNER_TEMP/smoke/logs:/logs" \
             sauron-nvr:smoke
 
-      - name: Verify live API, web UI, and TV companion endpoints
+      - name: Verify live API, built-in healthcheck, web UI & TV endpoints
         env:
           EXPECT_TAG: ${{ needs.verify.outputs.tag }}
           EXPECT_VER: ${{ needs.verify.outputs.version }}
@@ -175,7 +230,7 @@ jobs:
           set -euo pipefail
           healthy=0
           for i in $(seq 1 20); do
-            if ping_json="$(docker exec sauron-smoke curl -fsS http://127.0.0.1:8090/api/v1/ping 2>/dev/null)"; then
+            if ping_json="$(curl -fsS http://127.0.0.1:18090/api/v1/ping 2>/dev/null)"; then
               echo "Ping response: $ping_json"
               echo "$ping_json" | grep -q '"ok":true'
               echo "$ping_json" | grep -q "\"version\":\"${EXPECT_TAG}\""
@@ -195,11 +250,12 @@ jobs:
             exit 1
           fi
 
-          docker exec sauron-smoke curl -fsS http://127.0.0.1:8090/api/v1/healthz >/dev/null
-          docker exec sauron-smoke curl -fsS http://127.0.0.1:8090/api/v1/readyz >/dev/null
-          docker exec sauron-smoke curl -fsS http://127.0.0.1:8090/api/v1/system/hardware >/dev/null
-          docker exec sauron-smoke curl -fsS http://127.0.0.1:8090/ | grep -q "${EXPECT_VER}"
-          docker exec sauron-smoke curl -fsS http://127.0.0.1:8090/tv/appinfo.json | grep -q "\"${EXPECT_VER}\""
+          docker exec sauron-smoke /usr/local/bin/sauron-nvr healthcheck
+          curl -fsS http://127.0.0.1:18090/api/v1/healthz >/dev/null
+          curl -fsS http://127.0.0.1:18090/api/v1/readyz >/dev/null
+          curl -fsS http://127.0.0.1:18090/api/v1/system/hardware >/dev/null
+          curl -fsS http://127.0.0.1:18090/ | grep -q "${EXPECT_VER}"
+          curl -fsS http://127.0.0.1:18090/tv/appinfo.json | grep -q "\"${EXPECT_VER}\""
           echo "Smoke test passed for Sauron NVR ${EXPECT_TAG}."
 
       - name: Teardown smoke container
@@ -246,6 +302,7 @@ jobs:
           DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
           context: .
+          target: core
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
@@ -291,7 +348,7 @@ jobs:
           cat <<EOF > "$RUNNER_TEMP/release-notes.md"
           ## Docker Image (GitHub Container Registry)
 
-          Multi-arch image for \`linux/amd64\` and \`linux/arm64\`:
+          Lean multi-arch image for \`linux/amd64\` and \`linux/arm64\`:
 
           \`\`\`bash
           docker pull ${IMAGE}:${TAG}
@@ -300,6 +357,7 @@ jobs:
 
           - **Image digest:** \`${IMAGE}@${DIGEST}\`
           - **Upgrade via Compose:** \`docker compose pull && docker compose up -d\`
+          - **Optional local AI image:** build from source with \`docker build --target ai .\` or point \`SAURON_AI_URL\` at an external GPU/AI worker.
 
           ## LG webOS TV Package
 

@@ -434,7 +434,6 @@ class TestDynamicProviderSelectionAndHardwareGate(unittest.TestCase):
                 proc_cpuinfo_path=str(cpuinfo),
                 dev_dir=str(empty_dev),
                 sys_usb_dir=str(Path(tmp) / "usb"),
-                sys_drm_dir=str(Path(tmp) / "drm"),
                 platform_system="Linux",
                 platform_machine="x86_64",
                 cpu_count=4,
@@ -442,6 +441,7 @@ class TestDynamicProviderSelectionAndHardwareGate(unittest.TestCase):
                 lib_probe=lambda _lib: False,
             )
             self.assertFalse(hw.can_run_local_ai)
+            self.assertEqual(hw.cpu_model, "Intel(R) Celeron(R) J3455 CPU @ 1.50GHz")
             self.assertEqual(hw.accelerators(), [])
 
             engine = ai.LocalAIEngine(models_dir=tmp, hw=hw, env={})
@@ -457,25 +457,21 @@ class TestDynamicProviderSelectionAndHardwareGate(unittest.TestCase):
             self.assertEqual(det_res["detections"], [])
             self.assertTrue(det_res["standby"])
 
-    def test_low_power_celeron_n3160_with_vaapi_stays_standby_unless_coral_added(self) -> None:
+    def test_low_power_nas_stays_standby_unless_coral_or_rocm_added(self) -> None:
         """
-        Low-power pre-AVX2 NAS profile (Celeron N3160, sse4_2, NO AVX2,
-        WITH /dev/dri/renderD128 Intel VAAPI): MUST set can_run_local_ai=False and enter
-        standby; plugging in a USB Coral Edge TPU dynamically flips can_run_local_ai=True!
+        Low-power pre-AVX2 NAS (even with /dev/dri/renderD128 present): VAAPI is unsupported,
+        so it stays in standby; adding a USB Coral TPU or AMD ROCm (/dev/kfd) enables local AI!
         """
         with tempfile.TemporaryDirectory() as tmp:
             cpuinfo = Path(tmp) / "cpuinfo"
             cpuinfo.write_text(
-                "processor\t: 0\nmodel name\t: Intel(R) Celeron(R) CPU N3160 @ 1.60GHz\n"
+                "processor\t: 0\nmodel name\t: Low-Power Quad-Core NAS CPU @ 1.60GHz\n"
                 "flags\t\t: fpu vme de pse tsc msr pae aes sse4_1 sse4_2\n",
                 encoding="utf-8",
             )
             dev_dir = Path(tmp) / "dev"
             (dev_dir / "dri").mkdir(parents=True)
             (dev_dir / "dri" / "renderD128").write_text("", encoding="utf-8")
-            drm_vendor = Path(tmp) / "drm" / "renderD128" / "device"
-            drm_vendor.mkdir(parents=True)
-            (drm_vendor / "vendor").write_text("0x8086\n", encoding="utf-8")
             usb_dir = Path(tmp) / "usb"
             usb_dir.mkdir()
 
@@ -484,18 +480,35 @@ class TestDynamicProviderSelectionAndHardwareGate(unittest.TestCase):
                 proc_cpuinfo_path=str(cpuinfo),
                 dev_dir=str(dev_dir),
                 sys_usb_dir=str(usb_dir),
-                sys_drm_dir=str(Path(tmp) / "drm"),
                 platform_system="Linux",
                 platform_machine="x86_64",
                 cpu_count=4,
                 which_fn=lambda _cmd: None,
                 lib_probe=lambda _lib: False,
             )
-            self.assertTrue(hw_nas.has_intel_gpu)
             self.assertFalse(hw_nas.can_run_local_ai)
+            self.assertFalse(hw_nas.has_amd_gpu)
             self.assertEqual(ai.LocalAIEngine(models_dir=tmp, hw=hw_nas, env={}).health()["provider"], "standby")
 
-            # Now plug a USB Google Coral Edge TPU (18d1:9302) into the same Celeron NAS!
+            # Adding AMD Radeon ROCm (/dev/kfd) enables local AI
+            (dev_dir / "kfd").write_text("", encoding="utf-8")
+            hw_rocm = ai.probe_host_hardware(
+                env={},
+                proc_cpuinfo_path=str(cpuinfo),
+                dev_dir=str(dev_dir),
+                sys_usb_dir=str(usb_dir),
+                platform_system="Linux",
+                platform_machine="x86_64",
+                cpu_count=4,
+                which_fn=lambda _cmd: None,
+                lib_probe=lambda _lib: False,
+            )
+            self.assertTrue(hw_rocm.has_amd_gpu)
+            self.assertTrue(hw_rocm.can_run_local_ai)
+            self.assertIn("amd-rocm", hw_rocm.accelerators())
+            (dev_dir / "kfd").unlink()
+
+            # Plugging a USB Google Coral Edge TPU (18d1:9302) dynamically enables local AI
             coral_usb = usb_dir / "1-1"
             coral_usb.mkdir()
             (coral_usb / "idVendor").write_text("18d1\n", encoding="utf-8")
@@ -506,7 +519,6 @@ class TestDynamicProviderSelectionAndHardwareGate(unittest.TestCase):
                 proc_cpuinfo_path=str(cpuinfo),
                 dev_dir=str(dev_dir),
                 sys_usb_dir=str(usb_dir),
-                sys_drm_dir=str(Path(tmp) / "drm"),
                 platform_system="Linux",
                 platform_machine="x86_64",
                 cpu_count=4,
@@ -523,7 +535,6 @@ class TestDynamicProviderSelectionAndHardwareGate(unittest.TestCase):
                 proc_cpuinfo_path=str(cpuinfo),
                 dev_dir=str(dev_dir),
                 sys_usb_dir=str(usb_dir),
-                sys_drm_dir=str(Path(tmp) / "drm"),
                 platform_system="Linux",
                 platform_machine="x86_64",
                 cpu_count=4,
@@ -533,15 +544,15 @@ class TestDynamicProviderSelectionAndHardwareGate(unittest.TestCase):
             self.assertFalse(hw_disabled.can_run_local_ai)
 
     def test_provider_priority_ladder(self) -> None:
-        """Verify strict priority: Coral -> TensorRT -> CUDA -> OpenVINO -> CPU ONNX -> OpenCV -> NumPy -> Standby."""
+        """Verify strict priority: Coral -> TensorRT -> CUDA -> AMD ROCm -> OpenVINO -> CPU ONNX -> OpenCV -> NumPy -> Standby."""
         hw_all = ai.HostHardwareInfo(
             arch="x86_64",
             cpu_cores=8,
-            cpu_model="Xeon",
+            cpu_model="Server CPU",
             simd=["avx2"],
             coral_devices=["pci:0", "pci:1"],
             has_nvidia=True,
-            has_intel_gpu=True,
+            has_amd_gpu=True,
             can_run_local_ai=True,
         )
 
@@ -550,7 +561,7 @@ class TestDynamicProviderSelectionAndHardwareGate(unittest.TestCase):
             hw=hw_all,
             has_litert=True,
             has_coral_models=True,
-            ort_providers=["TensorrtExecutionProvider", "CUDAExecutionProvider", "OpenVINOExecutionProvider", "CPUExecutionProvider"],
+            ort_providers=["TensorrtExecutionProvider", "CUDAExecutionProvider", "ROCMExecutionProvider", "OpenVINOExecutionProvider", "CPUExecutionProvider"],
             has_onnx_models=True,
             has_opencv=True,
             has_numpy=True,
@@ -558,7 +569,7 @@ class TestDynamicProviderSelectionAndHardwareGate(unittest.TestCase):
         self.assertEqual(sel, "coral-edgetpu")
         self.assertEqual(
             avail,
-            ["coral-edgetpu", "nvidia-tensorrt", "nvidia-cuda", "intel-openvino", "cpu-onnx", "opencv-motion", "numpy-motion"],
+            ["coral-edgetpu", "nvidia-tensorrt", "nvidia-cuda", "amd-rocm", "intel-openvino", "cpu-onnx", "opencv-motion", "numpy-motion"],
         )
 
         # 2. Without Coral -> NVIDIA TensorRT
@@ -566,7 +577,7 @@ class TestDynamicProviderSelectionAndHardwareGate(unittest.TestCase):
             hw=hw_all,
             has_litert=False,
             has_coral_models=False,
-            ort_providers=["TensorrtExecutionProvider", "CUDAExecutionProvider", "OpenVINOExecutionProvider", "CPUExecutionProvider"],
+            ort_providers=["TensorrtExecutionProvider", "CUDAExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider"],
             has_onnx_models=True,
             has_opencv=True,
             has_numpy=True,
@@ -578,25 +589,25 @@ class TestDynamicProviderSelectionAndHardwareGate(unittest.TestCase):
             hw=hw_all,
             has_litert=False,
             has_coral_models=False,
-            ort_providers=["CUDAExecutionProvider", "OpenVINOExecutionProvider", "CPUExecutionProvider"],
+            ort_providers=["CUDAExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider"],
             has_onnx_models=True,
             has_opencv=True,
             has_numpy=True,
         )
         self.assertEqual(sel, "nvidia-cuda")
 
-        # 4. Without NVIDIA -> Intel OpenVINO
-        hw_intel = ai.HostHardwareInfo(arch="x86_64", cpu_cores=8, cpu_model="Core Ultra", simd=["avx2"], has_intel_gpu=True, can_run_local_ai=True)
+        # 4. AMD Radeon ROCm host
+        hw_amd = ai.HostHardwareInfo(arch="x86_64", cpu_cores=8, cpu_model="Ryzen", simd=["avx2"], has_amd_gpu=True, can_run_local_ai=True)
         sel, _ = ai.select_best_provider_plan(
-            hw=hw_intel,
+            hw=hw_amd,
             has_litert=False,
             has_coral_models=False,
-            ort_providers=["OpenVINOExecutionProvider", "CPUExecutionProvider"],
+            ort_providers=["ROCMExecutionProvider", "CPUExecutionProvider"],
             has_onnx_models=True,
             has_opencv=True,
             has_numpy=True,
         )
-        self.assertEqual(sel, "intel-openvino")
+        self.assertEqual(sel, "amd-rocm")
 
         # 5. Pure CPU ONNX INT8
         hw_cpu = ai.HostHardwareInfo(arch="x86_64", cpu_cores=8, cpu_model="Ryzen", simd=["avx2"], can_run_local_ai=True)
@@ -1079,10 +1090,50 @@ class TestHTTPEndpoints(unittest.TestCase):
             self.assertEqual(st_d, 200)
             self.assertEqual(d_body["detections"], [])
             self.assertEqual(d_body["maskedOutCount"], 0)
+
+            # Standby mode MUST gate /embed-face with 503
+            st_e, e_body = http_request(
+                f"http://127.0.0.1:{port}/embed-face",
+                method="POST",
+                data=make_ppm_bytes(16, 16),
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            self.assertEqual(st_e, 503)
+            self.assertTrue(e_body.get("standby"))
         finally:
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
+
+        # Invalid numeric types / NaN / Inf MUST return HTTP 400 (never 500 or non-standard NaN JSON)
+        for bad_body in (
+            json.dumps({"embedding": [1.0, 0.0], "threshold": []}).encode("utf-8"),
+            b'{"embedding":[1.0,0.0],"threshold":"NaN"}',
+            b'{"embedding":[1.0,"Infinity"],"threshold":0.5}',
+        ):
+            st_bad_num, body_bad_num = http_request(
+                f"{self.base_url}/match-face",
+                method="POST",
+                data=bad_body,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_bad_num, 400)
+            self.assertFalse(body_bad_num["ok"])
+
+        # Zero threshold must NOT be overwritten by default 0.55
+        st_zero, zero_body = http_request(
+            f"{self.base_url}/match-face",
+            method="POST",
+            data=json.dumps({"embedding": [1.0, 0.0], "vault": [{"id": "p1", "name": "A", "embedding": [0.0, 1.0]}], "threshold": 0.0}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_zero, 200)
+        self.assertEqual(zero_body["match"]["threshold"], 0.0)
+        self.assertTrue(zero_body["match"]["matched"])
+
+        # SimpleRGBImage rejects zero/negative dimensions
+        with self.assertRaises(ValueError):
+            ai.SimpleRGBImage(0, 0, bytearray())
 
         # Decompression bomb guard: oversized P6 PPM (>8192px) rejected before allocation
         with self.assertRaises(ValueError):

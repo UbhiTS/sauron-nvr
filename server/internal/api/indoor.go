@@ -218,6 +218,32 @@ func newIndoorControls(ctx context.Context) *indoorControls {
 	}
 }
 
+// Close cancels active deterrence holds and waits briefly for hardware Off confirmations.
+func (c *indoorControls) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	active := make([]*alarm, 0, len(c.alarms))
+	for _, a := range c.alarms {
+		a.stop()
+		active = append(active, a)
+	}
+	c.mu.Unlock()
+	if len(active) == 0 {
+		return
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for _, a := range active {
+		select {
+		case <-a.done:
+		case <-deadline.C:
+			return
+		}
+	}
+}
+
 func (s *Server) handleControlProxy(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPut {
 		var next *controlProxy

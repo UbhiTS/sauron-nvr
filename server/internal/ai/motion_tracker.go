@@ -124,6 +124,16 @@ func (t *MotionEventTracker) HandleSignal(_ context.Context, cam models.Camera, 
 	return evID, nil
 }
 
+// ForgetCamera drops cached motion state when a camera is deleted.
+func (t *MotionEventTracker) ForgetCamera(camID string) {
+	if t == nil || camID == "" {
+		return
+	}
+	t.mu.Lock()
+	delete(t.states, camID)
+	t.mu.Unlock()
+}
+
 // Tick updates active motion events periodically and auto-closes any stuck event exceeding maxDuration.
 func (t *MotionEventTracker) Tick() {
 	now := t.nowFn()

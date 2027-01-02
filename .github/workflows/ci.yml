@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  verify:
+    name: Verify versions, Go, AI & browser tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify release version & LG IPK alignment
+        run: python3 scripts/release.py
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+          cache-dependency-path: server/go.sum
+
+      - name: Go vet, race tests & Linux cross-builds
+        working-directory: server
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -o /dev/null ./cmd/sauron
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/sauron
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Python AI worker unit tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r ai/requirements.txt
+          python -m unittest discover -s ai -v
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Install Playwright Chromium & Acorn for browser/ES5 tests
+        run: |
+          npm install --prefix tmp/local --no-save --no-package-lock playwright@1.65.1 acorn@8.19.0
+          node tmp/local/node_modules/playwright/cli.js install --with-deps chromium
+
+      - name: Verify LG webOS TV ES5 syntax & run all JS/Playwright tests
+        run: |
+          set -euo pipefail
+          export NODE_PATH="$PWD/tmp/local/node_modules"
+          node -e '
+            const fs = require("fs");
+            const acorn = require("acorn");
+            for (const f of ["tv-webos/tv-app.js", "tv-webos/tv-stream-player.js", "tv-webos/webOSTV.js"]) {
+              acorn.parse(fs.readFileSync(f, "utf8"), { ecmaVersion: 5 });
+              console.log("ES5 OK:", f);
+            }
+          '
+          node --test tests/*.cjs

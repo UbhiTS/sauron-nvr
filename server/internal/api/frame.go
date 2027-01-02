@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -303,7 +304,22 @@ func (s *Server) decodeFrame(ctx context.Context, path string, input *recorder.F
 		cmd.Stdin = input
 	}
 	cmd.WaitDelay = time.Second
-	return cmd.Output()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	data, rErr := io.ReadAll(io.LimitReader(stdout, 4<<20))
+	wErr := cmd.Wait()
+	if rErr != nil {
+		return nil, rErr
+	}
+	if wErr != nil {
+		return nil, wErr
+	}
+	return data, nil
 }
 
 func queryInt(r *http.Request, key string, def int) int {

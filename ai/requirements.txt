@@ -16,8 +16,8 @@ Pillow>=10.0,<14
 # NVIDIA CUDA / TensorRT (requires NVIDIA driver + CUDA runtime):
 # onnxruntime-gpu>=1.20
 #
-# Intel OpenVINO (Intel iGPU / NPU / AVX2+VNNI CPU):
-# onnxruntime-openvino>=1.20
+# AMD Radeon ROCm (requires ROCm /dev/kfd + ROCm runtime):
+# onnxruntime-rocm>=1.20
 #
 # CPU ONNX Runtime INT8 (universal x86 AVX2/AVX-512 & ARM64 NEON):
 # onnxruntime>=1.20

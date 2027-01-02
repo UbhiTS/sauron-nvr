@@ -146,13 +146,84 @@ func ValidateStreamURL(raw string, allowInternalRTSP bool) error {
 	if host == "" || ((host == "localhost" || strings.HasSuffix(host, ".localhost")) && !isInternalRTSP) {
 		return fmt.Errorf("stream URL host not permitted")
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := parseIPStrict(host); ip != nil {
 		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 			return fmt.Errorf("link-local or multicast stream URL not permitted")
 		}
 		if ip.IsLoopback() && !isInternalRTSP {
 			return fmt.Errorf("loopback stream URL not permitted")
 		}
+	}
+	return nil
+}
+
+// ValidateCameraHost validates a camera IP or hostname against URL injection and unsafe targets.
+func ValidateCameraHost(raw string, allowLoopback bool) error {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return fmt.Errorf("camera host is required")
+	}
+	if strings.HasPrefix(host, "-") || strings.ContainsAny(host, "/?#@\\\r\n\x00 \t") {
+		return fmt.Errorf("invalid camera host characters")
+	}
+	clean := strings.ToLower(strings.TrimRight(strings.Trim(host, "[]"), "."))
+	if clean == "" {
+		return fmt.Errorf("empty camera host")
+	}
+	if !allowLoopback && (clean == "localhost" || strings.HasSuffix(clean, ".localhost")) {
+		return fmt.Errorf("loopback camera host not permitted")
+	}
+	if ip := parseIPStrict(clean); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("link-local or multicast camera host not permitted")
+		}
+		if ip.IsLoopback() && !allowLoopback {
+			return fmt.Errorf("loopback camera host not permitted")
+		}
+	}
+	return nil
+}
+
+// parseIPStrict parses standard IPs and non-canonical numeric IPv4 forms (decimal/hex/octal like 2130706433 or 0x7f000001).
+func parseIPStrict(host string) net.IP {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip
+	}
+	if v, err := strconv.ParseUint(host, 0, 32); err == nil {
+		return net.IPv4(byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) >= 2 && len(parts) <= 4 {
+		var vals [4]uint64
+		for i, p := range parts {
+			if p == "" {
+				return nil
+			}
+			v, err := strconv.ParseUint(p, 0, 32)
+			if err != nil {
+				return nil
+			}
+			vals[i] = v
+		}
+		var n uint32
+		switch len(parts) {
+		case 2:
+			if vals[0] > 0xff || vals[1] > 0xffffff {
+				return nil
+			}
+			n = uint32(vals[0]<<24 | vals[1])
+		case 3:
+			if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+				return nil
+			}
+			n = uint32(vals[0]<<24 | vals[1]<<16 | vals[2])
+		case 4:
+			if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+				return nil
+			}
+			n = uint32(vals[0]<<24 | vals[1]<<16 | vals[2]<<8 | vals[3])
+		}
+		return net.IPv4(byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
 	}
 	return nil
 }

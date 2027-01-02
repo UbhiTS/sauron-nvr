@@ -31,8 +31,13 @@ node_modules/
 *.db-wal
 *.db-shm
 *.sqlite*
+*.pem
+*.key
+*.test
 .env
 .env.*
+sauron-nvr/
+go2rtc.yaml
+go2rtc.custom.yaml
 server/sauron
 server/sauron.exe
-

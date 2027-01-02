@@ -360,7 +360,7 @@
 
     var destroyed = false, segBase = 0, seekOff = 0, loadSeq = 0, headXhr = null, headT = null, vwT = null, posterT = null;
     var seekNotified = true, holdPaused = false, seekStartMs = 0;
-    var loadedDate = "", segStart = -1, segEnd = -1, hasSource = false, pendingTarget = null, seekApplied = false, inflightKey = "";
+    var loadedDate = "", segStart = -1, segEnd = -1, segCodec = "", hasSource = false, pendingTarget = null, seekApplied = false, inflightKey = "";
     var segTier = "", prepareXhr = null, prepareSent = false, prepareAfter = 0;
 
     // Warm only the next recording's index during stable solo playback.
@@ -411,10 +411,20 @@
     }
     function abortHead() { headT = clearT(headT); clearXhr(headXhr, true); headXhr = null; inflightKey = ""; }
 
+    function isHevc(c) {
+      var s = String(c || "").toLowerCase();
+      return s === "hevc" || s === "h265" || s === "h.265" || s.indexOf("hvc1") === 0 || s.indexOf("hev1") === 0;
+    }
     function playbackUrl() {
       return serverUrl + "/api/v1/recordings/play?camera=" + encodeURIComponent(camId) + "&date=" + encodeURIComponent(loadedDate) + "&sec=" + targetSec + "&tier=" + encodeURIComponent(tier);
     }
-    function applySrc(url, seq, isH264) {
+    function failPlayback(msg) {
+      cancelPrepare();
+      hasSource = false; segStart = segEnd = -1; pendingTarget = null;
+      setElClass(video, "is-playing", false); setElClass(img, "is-behind-video", false);
+      settleSeek(false); onError(msg || "");
+    }
+    function applySrc(url, seq) {
       if (destroyed || !video || seq !== loadSeq) return;
       cancelPrepare(); prepareSent = false;
       video.onwaiting = video.onseeking = video.onpause = cancelPrepare;
@@ -423,12 +433,6 @@
       pendingTarget = seekOff > 0 ? seekOff : null;
       setElClass(video, "is-playing", false);
 
-      function fallbackH264() {
-        if (destroyed || seq !== loadSeq || legacyWebOS || isH264) return false;
-        segBase = targetSec; seekOff = 0; segStart = segEnd = -1;
-        applySrc(playbackUrl() + "&format=h264", seq, true);
-        return true;
-      }
       function applyInitialSeek() {
         if (destroyed || seq !== loadSeq || !hasSource || seekApplied) return;
         seekApplied = true;
@@ -444,8 +448,13 @@
         if (destroyed || seq !== loadSeq || !hasSource) return;
         applyInitialSeek();
         if (!seekApplied) { video.onerror(); return; }
-        if (!legacyWebOS && !isH264 && video.videoWidth === 0) {
-          vwT = setTimeout(function () { if (!destroyed && seq === loadSeq && video && video.videoWidth === 0) fallbackH264(); }, 350);
+        if (video.videoWidth === 0 && isHevc(segCodec)) {
+          vwT = setTimeout(function () {
+            if (!destroyed && seq === loadSeq && video && video.videoWidth === 0) {
+              resetVideo(video);
+              failPlayback("H.265 (HEVC) playback is not supported on this device");
+            }
+          }, 350);
         }
         presentFrame(false); syncPlaying();
       };
@@ -469,11 +478,10 @@
         onEnded(segEnd > segBase ? segEnd + 1 : Math.ceil(segBase + (video.duration && isFinite(video.duration) ? video.duration : 300)) + 1);
       };
       video.onerror = function () {
-        if (destroyed || seq !== loadSeq || fallbackH264()) return;
-        cancelPrepare();
-        hasSource = false; segStart = segEnd = -1; pendingTarget = null;
-        setElClass(video, "is-playing", false); setElClass(img, "is-behind-video", false);
-        settleSeek(false); onError();
+        if (destroyed || seq !== loadSeq) return;
+        var code = video.error ? video.error.code : 0;
+        var msg = ((code === 3 || code === 4) && isHevc(segCodec)) ? "H.265 (HEVC) playback is not supported on this device" : "";
+        failPlayback(msg);
       };
       applyVideoMutedState(video, isMuted); video.src = url;
       try { video.playbackRate = playSpeed; } catch (_) {}
@@ -520,9 +528,9 @@
 
       var cachedSeg = lookupSegMeta(source, dateIso, exactSec);
       if (cachedSeg) {
-        inflightKey = ""; segBase = segStart = cachedSeg.startSec; segEnd = cachedSeg.endSec; segTier = cachedSeg.tier;
+        inflightKey = ""; segBase = segStart = cachedSeg.startSec; segEnd = cachedSeg.endSec; segTier = cachedSeg.tier; segCodec = "";
         seekOff = Math.max(0, exactSec - cachedSeg.startSec);
-        applySrc(basePlayUrl, seq, false);
+        applySrc(basePlayUrl, seq);
         return;
       }
 
@@ -531,6 +539,11 @@
       function finishHead(isErr) {
         if (headDone || destroyed || seq !== loadSeq) return;
         headDone = true; headT = clearT(headT); clearXhr(xhr, false); headXhr = null; inflightKey = "";
+        if (!isErr && xhr.status === 415) {
+          posterT = clearT(posterT); resetVideo(video);
+          if (img) { img.onload = null; setElClass(img, "is-loaded", false); }
+          settleSeek(false); onError("H.265 (HEVC) playback is not supported on this device"); return;
+        }
         // A raw recording starts at the segment boundary. Without metadata its first
         // frame could be minutes earlier than the time shown on the timeline.
         var hs = isErr ? NaN : parseInt(xhr.getResponseHeader("X-Sauron-Segment-Start-Sec") || "", 10);
@@ -541,18 +554,12 @@
         }
         var he = parseInt(xhr.getResponseHeader("X-Sauron-Segment-End-Sec") || "", 10);
         var ho = parseFloat(xhr.getResponseHeader("X-Sauron-Seek-Offset-Sec") || "");
-        var ht = String(xhr.getResponseHeader("X-Sauron-Transcoded") || "").toLowerCase();
-        var isTrans = ht === "h264" || ht === "1" || ht === "true";
-        if (isTrans) {
-          var hp = parseInt(xhr.getResponseHeader("X-Sauron-Play-Start-Sec") || "", 10);
-          segBase = !isNaN(hp) && hp >= 0 ? hp : reqSec; seekOff = 0;
-        } else {
-          segBase = segStart = hs;
-          segTier = String(xhr.getResponseHeader("X-Sauron-Segment-Tier") || tier).toLowerCase();
-          if (he > hs) { segEnd = he; cacheSegMeta(source, dateIso, hs, he, segTier); }
-          seekOff = !isNaN(ho) && ho >= 0 ? ho + fracSec : Math.max(0, exactSec - hs);
-        }
-        applySrc(basePlayUrl, seq, isTrans);
+        segBase = segStart = hs;
+        segTier = String(xhr.getResponseHeader("X-Sauron-Segment-Tier") || tier).toLowerCase();
+        segCodec = String(xhr.getResponseHeader("X-Sauron-Codec") || "").toLowerCase();
+        if (he > hs) { segEnd = he; cacheSegMeta(source, dateIso, hs, he, segTier); }
+        seekOff = !isNaN(ho) && ho >= 0 ? ho + fracSec : Math.max(0, exactSec - hs);
+        applySrc(basePlayUrl, seq);
       }
       try { xhr.open("HEAD", basePlayUrl, true); xhr.timeout = 12000; } catch (_) { finishHead(true); return; }
       xhr.onreadystatechange = function () { if (xhr.readyState === 4) finishHead(false); };

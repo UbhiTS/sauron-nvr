@@ -49,9 +49,31 @@ func NewService(cfg *config.Config, store *db.Store) *Service {
 	return &Service{
 		cfg: cfg, store: store, sem: make(chan struct{}, 1),
 		runCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, name, args...).CombinedOutput()
+			cmd := exec.CommandContext(ctx, name, args...)
+			cmd.WaitDelay = 4 * time.Second
+			var out limitedBuffer
+			out.max = 16 * 1024
+			cmd.Stdout, cmd.Stderr = &out, &out
+			err := cmd.Run()
+			return out.buf, err
 		},
 	}
+}
+
+type limitedBuffer struct {
+	max int
+	buf []byte
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if rem := b.max - len(b.buf); rem > 0 {
+		if len(p) > rem {
+			b.buf = append(b.buf, p[:rem]...)
+		} else {
+			b.buf = append(b.buf, p...)
+		}
+	}
+	return len(p), nil
 }
 
 // WithRunner overrides the command runner (used in unit tests).

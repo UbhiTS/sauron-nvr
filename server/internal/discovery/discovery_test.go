@@ -111,19 +111,19 @@ func TestProbeONVIFEndpointAndPullMotion(t *testing.T) {
 
 func TestParseScanTargetsAndSelfFilter(t *testing.T) {
 	// 1. Single /24 CIDR excludes network (.0) and broadcast (.255) -> 254 hosts
-	ips, labels, err := ParseScanTargets("192.168.2.0/24", nil)
+	ips, labels, err := ParseScanTargets("192.168.50.0/24", nil)
 	if err != nil {
 		t.Fatalf("ParseScanTargets /24 failed: %v", err)
 	}
-	if len(ips) != 254 || ips[0] != "192.168.2.1" || ips[253] != "192.168.2.254" {
+	if len(ips) != 254 || ips[0] != "192.168.50.1" || ips[253] != "192.168.50.254" {
 		t.Fatalf("unexpected /24 hosts: len=%d first=%q last=%q", len(ips), ips[0], ips[len(ips)-1])
 	}
-	if len(labels) != 1 || labels[0] != "192.168.2.0/24" {
+	if len(labels) != 1 || labels[0] != "192.168.50.0/24" {
 		t.Fatalf("unexpected labels: %v", labels)
 	}
 
 	// 2. Comma-separated CIDRs + ranges + deduplication
-	ips, labels, err = ParseScanTargets("192.168.2.10-192.168.2.12, 192.168.2.11-14", []string{"10.0.1.5/32"})
+	ips, labels, err = ParseScanTargets("192.168.50.10-192.168.50.12, 192.168.50.11-14", []string{"10.0.1.5/32"})
 	if err != nil {
 		t.Fatalf("ParseScanTargets multi failed: %v", err)
 	}
@@ -140,12 +140,17 @@ func TestParseScanTargetsAndSelfFilter(t *testing.T) {
 		t.Fatalf("expected /21 (>1024 hosts) to be rejected")
 	}
 
-	// 4. Malformed CIDR & reversed range rejected
-	if _, _, err := ParseScanTargets("not-a-cidr/24", nil); err == nil {
-		t.Fatalf("expected invalid CIDR error")
+	// 4. Malformed CIDR, reversed range, public internet, & cloud metadata ranges rejected
+	for _, bad := range []string{"not-a-cidr/24", "192.168.50.50-192.168.50.10", "8.8.8.0/24", "169.254.169.0/24"} {
+		if _, _, err := ParseScanTargets(bad, nil); err == nil {
+			t.Fatalf("expected ParseScanTargets(%q) to fail", bad)
+		}
 	}
-	if _, _, err := ParseScanTargets("192.168.2.50-192.168.2.10", nil); err == nil {
-		t.Fatalf("expected reversed IP range error")
+	if pr := ProbeIP(context.Background(), "127.0.0.1", "", ""); pr.OK || pr.Message == "" {
+		t.Fatalf("expected ProbeIP to reject loopback, got %+v", pr)
+	}
+	if pr := ProbeIP(context.Background(), "169.254.169.254", "", ""); pr.OK || pr.Message == "" {
+		t.Fatalf("expected ProbeIP to reject link-local, got %+v", pr)
 	}
 
 	// 5. Self-discovery filter skips host IPs (e.g. NVR host 192.168.1.10 & container bridge 10.0.5.1)
@@ -161,10 +166,10 @@ func TestParseScanTargetsAndSelfFilter(t *testing.T) {
 func TestDahuaEventCGIDigestAndParser(t *testing.T) {
 	// 1. Credential extraction fallback from MainURL
 	host, user, pass := CameraCredentials(models.Camera{
-		ID:      "lorex-1",
-		MainURL: "rtsp://admin:TestSecret99@192.168.2.210:554/cam/realmonitor?channel=1&subtype=0",
+		ID:      "cam-a",
+		MainURL: "rtsp://admin:TestSecret99@192.168.50.10:554/cam/realmonitor?channel=1&subtype=0",
 	})
-	if host != "192.168.2.210" || user != "admin" || pass != "TestSecret99" {
+	if host != "192.168.50.10" || user != "admin" || pass != "TestSecret99" {
 		t.Fatalf("unexpected extracted creds: host=%q user=%q pass=%q", host, user, pass)
 	}
 
@@ -247,7 +252,7 @@ func TestPushCameraNameCGIAndONVIF(t *testing.T) {
 				return
 			}
 			if r.URL.Query().Get("action") == "getConfig" {
-				_, _ = io.WriteString(w, "table.ChannelTitle[0].Name=Main Door\r\n")
+				_, _ = io.WriteString(w, "table.ChannelTitle[0].Name=Entryway\r\n")
 				return
 			}
 			if r.URL.Query().Get("action") == "setConfig" {
@@ -278,7 +283,7 @@ func TestPushCameraNameCGIAndONVIF(t *testing.T) {
 
 	// FetchDahuaChannelTitle
 	title, err := FetchDahuaChannelTitle(context.Background(), u.Hostname(), port, "admin", "TestPass123")
-	if err != nil || title != "Main Door" {
+	if err != nil || title != "Entryway" {
 		t.Fatalf("FetchDahuaChannelTitle failed: title=%q err=%v", title, err)
 	}
 
@@ -421,8 +426,8 @@ func TestProbeIPAuthRequiredNeverReturnsReolinkPath(t *testing.T) {
 	}
 
 	// Verify InjectRTSPCreds embeds credentials cleanly without duplicating when already present
-	injected := InjectRTSPCreds("rtsp://192.168.2.211:554/cam/realmonitor?channel=1&subtype=0", "admin", "TestPass1")
-	if injected != "rtsp://admin:TestPass1@192.168.2.211:554/cam/realmonitor?channel=1&subtype=0" {
+	injected := InjectRTSPCreds("rtsp://192.168.50.11:554/cam/realmonitor?channel=1&subtype=0", "admin", "TestPass1")
+	if injected != "rtsp://admin:TestPass1@192.168.50.11:554/cam/realmonitor?channel=1&subtype=0" {
 		t.Fatalf("unexpected InjectRTSPCreds output: %q", injected)
 	}
 	unchanged := InjectRTSPCreds(injected, "other", "other")
@@ -457,13 +462,13 @@ func TestStreamSecurityValidationAndONVIFSSRFGuard(t *testing.T) {
 	}
 
 	// 2. ONVIF same-host XAddr guard blocks foreign hosts and non-HTTP schemes
-	if got := validateSameHostURL("192.168.2.210", "http://169.254.169.254/latest/meta-data"); got != "" {
+	if got := validateSameHostURL("192.168.50.10", "http://169.254.169.254/latest/meta-data"); got != "" {
 		t.Fatalf("expected foreign XAddr blocked, got %q", got)
 	}
-	if got := validateSameHostURL("192.168.2.210", "file:///etc/passwd"); got != "" {
+	if got := validateSameHostURL("192.168.50.10", "file:///etc/passwd"); got != "" {
 		t.Fatalf("expected file:// XAddr blocked, got %q", got)
 	}
-	if got := validateSameHostURL("192.168.2.210", "http://192.168.2.210:80/onvif/media_service"); got == "" {
+	if got := validateSameHostURL("192.168.50.10", "http://192.168.50.10:80/onvif/media_service"); got == "" {
 		t.Fatalf("expected same-host ONVIF XAddr allowed")
 	}
 }

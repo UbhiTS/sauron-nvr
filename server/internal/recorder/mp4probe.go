@@ -133,15 +133,17 @@ type activeSnapEntry struct {
 	createdAt time.Time
 }
 
-func activeSnapDir() string { return filepath.Join(os.TempDir(), "sauron-active-play") }
-
-// CleanupActiveSnaps sweeps stale temporary remux files from /tmp/sauron-active-play (maxAge=0 cleans all on boot).
-func (m *Manager) CleanupActiveSnaps(maxAge time.Duration) {
-	dir := activeSnapDir()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
+// ActiveSnapDir returns the private scratch directory used for active-segment faststart remux snapshots.
+func (m *Manager) ActiveSnapDir() string {
+	if m != nil && m.cfg != nil && m.cfg.DataDir != "" {
+		return filepath.Join(m.cfg.DataDir, "active-play")
 	}
+	return filepath.Join(os.TempDir(), "sauron-active-play")
+}
+
+// CleanupActiveSnaps sweeps stale temporary remux files and expired remuxFailed entries (maxAge=0 cleans all on boot).
+func (m *Manager) CleanupActiveSnaps(maxAge time.Duration) {
+	dir := m.ActiveSnapDir()
 	m.remuxMu.Lock()
 	activePaths := map[string]bool{}
 	for k, v := range m.activeSnaps {
@@ -152,7 +154,16 @@ func (m *Manager) CleanupActiveSnaps(maxAge time.Duration) {
 			activePaths[v.path] = true
 		}
 	}
+	for k, ts := range m.remuxFailed {
+		if maxAge == 0 || time.Since(ts) >= remuxFailCooldown {
+			delete(m.remuxFailed, k)
+		}
+	}
 	m.remuxMu.Unlock()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
 	now := time.Now()
 	for _, e := range entries {
 		if e.IsDir() {
@@ -301,7 +312,11 @@ func (m *Manager) runRemux(ctx context.Context, ffmpegBin string, args []string)
 	if m.remuxCmd != nil {
 		return m.remuxCmd(ctx, ffmpegBin, args...)
 	}
-	return exec.CommandContext(ctx, ffmpegBin, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+	out := &tailBuffer{max: 16 * 1024}
+	cmd.Stdout, cmd.Stderr, cmd.WaitDelay = out, out, 4*time.Second
+	err := cmd.Run()
+	return []byte(out.String()), err
 }
 
 func (m *Manager) remuxClosedInPlace(ctx context.Context, ffmpegBin, segPath string, origModTime time.Time, isHEVC bool) (string, error) {
@@ -325,8 +340,8 @@ func (m *Manager) remuxClosedInPlace(ctx context.Context, ffmpegBin, segPath str
 }
 
 func (m *Manager) remuxActiveSnapshot(ctx context.Context, ffmpegBin, segPath string, isHEVC bool) (string, error) {
-	dir := activeSnapDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dir := m.ActiveSnapDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	h := sha1.Sum([]byte(segPath))

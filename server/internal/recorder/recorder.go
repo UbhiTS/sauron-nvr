@@ -90,6 +90,7 @@ type Manager struct {
 	playback atomic.Pointer[PlaybackIndex]
 
 	mu, indexMu, indexWriteMu            sync.Mutex
+	wg                                   sync.WaitGroup
 	workers                              map[string]*activeWorker
 	cameras                              map[string]models.Camera
 	lastSegmentWrite                     map[string]time.Time
@@ -179,32 +180,34 @@ func (m *Manager) Start(ctx context.Context) {
 	m.ctx = ctx
 	m.mu.Unlock()
 
-	m.CleanupActiveSnaps(0) // Wipe stale /tmp/sauron-active-play files from prior runs
-	go m.runPeriodic(ctx, 15*time.Minute, m.ensureAllDateDirs)
-	go func() {
+	m.CleanupActiveSnaps(0) // Wipe stale active-play snapshot files from prior runs
+	m.goBG(func() { m.runPeriodic(ctx, 15*time.Minute, m.ensureAllDateDirs) })
+	m.goBG(func() {
 		var tips map[string]liveTip
 		update := func() { tips = m.indexLive(time.Now(), tips) }
 		update() // Publish each stream's newest file before starting the disk walk.
-		go func() {
+		m.goBG(func() {
 			m.indexRecentDays()
 			m.runPeriodic(ctx, 2*time.Minute, m.indexRecentDays)
-		}()
+		})
 		m.runPeriodic(ctx, 3*time.Second, update)
-	}()
-	go m.runPeriodic(ctx, 20*time.Second, func() {
-		m.CleanupActiveSnaps(90 * time.Second)
-		m.checkStalledWorkers()
+	})
+	m.goBG(func() {
+		m.runPeriodic(ctx, 20*time.Second, func() {
+			m.CleanupActiveSnaps(90 * time.Second)
+			m.checkStalledWorkers()
+		})
 	})
 	// Only recent sub streams are finalized. Main recordings use read-only virtual playback.
-	go func() {
+	m.goBG(func() {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(45 * time.Second):
 		}
 		m.runPeriodic(ctx, 60*time.Second, func() { m.finalizeClosedSegments(ctx, 2) })
-	}()
-	go func() {
+	})
+	m.goBG(func() {
 		select {
 		case <-ctx.Done():
 			return
@@ -220,7 +223,33 @@ func (m *Manager) Start(ctx context.Context) {
 				log.Printf("[recorder] retention pruned %d old segment(s)", n)
 			}
 		})
+	})
+}
+
+func (m *Manager) goBG(fn func()) {
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		fn()
 	}()
+}
+
+// Wait blocks until all recorder workers and background loops have exited cleanly.
+func (m *Manager) Wait() {
+	if m != nil {
+		m.wg.Wait()
+	}
+}
+
+// ForgetCamera cleans up per-camera timestamp state when a camera is removed.
+func (m *Manager) ForgetCamera(camID string) {
+	if m == nil || camID == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.lastSegmentWrite, camID+":main")
+	delete(m.lastSegmentWrite, camID+":sub")
+	m.mu.Unlock()
 }
 
 func (m *Manager) runPeriodic(ctx context.Context, interval time.Duration, fn func()) {
@@ -382,7 +411,8 @@ func (m *Manager) SyncCameras(cameras []models.Camera) {
 			startedAt: now, runningSince: now, running: true,
 		}
 		m.workers[key] = w
-		go m.runCameraLoop(wCtx, ffmpegPath, d.cam, d.spec, w, time.Duration(stagger)*50*time.Millisecond)
+		camCopy, specCopy, delay := d.cam, d.spec, time.Duration(stagger)*50*time.Millisecond
+		m.goBG(func() { m.runCameraLoop(wCtx, ffmpegPath, camCopy, specCopy, w, delay) })
 		stagger++
 	}
 }
@@ -945,6 +975,19 @@ func (m *Manager) evictIndexed(dir string, paths []string) {
 	for _, path := range paths {
 		delete(m.indexedFiles, path)
 	}
+	m.remuxMu.Lock()
+	if dir != "" {
+		prefix := filepath.Clean(dir) + string(os.PathSeparator)
+		for k := range m.remuxFailed {
+			if strings.HasPrefix(k, prefix) {
+				delete(m.remuxFailed, k)
+			}
+		}
+	}
+	for _, path := range paths {
+		delete(m.remuxFailed, path)
+	}
+	m.remuxMu.Unlock()
 }
 
 func countMP4s(root string) int {

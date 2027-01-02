@@ -165,6 +165,12 @@ func ParseScanTargets(subnet string, subnets []string) (ips, labels []string, er
 			return fmt.Errorf("target exceeds maximum of %d hosts (/22)", MaxScanHosts)
 		}
 		for cur := sVal; cur <= eVal; cur++ {
+			var b [4]byte
+			binary.BigEndian.PutUint32(b[:], cur)
+			ip := net.IP(b[:])
+			if !ip.IsPrivate() && !ip.IsLoopback() {
+				return fmt.Errorf("only private LAN IPv4 ranges are permitted (blocked %s)", ip.String())
+			}
 			if !seen[cur] {
 				if len(nums)+1 > MaxScanHosts {
 					return fmt.Errorf("scan target exceeds maximum of %d hosts (/22)", MaxScanHosts)
@@ -640,7 +646,10 @@ func discoverGo2RTCStreams(ctx context.Context, apiURL string) []DiscoveredCamer
 	if err != nil {
 		return nil
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	var streams map[string]any
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&streams) != nil {
 		return nil
@@ -658,12 +667,8 @@ func discoverGo2RTCStreams(ctx context.Context, apiURL string) []DiscoveredCamer
 func ProbeIP(ctx context.Context, ip, username, password string) *ProbeIPResult {
 	ip = strings.TrimSpace(ip)
 	res := &ProbeIPResult{IP: ip, OnvifPort: 80, OpenPorts: []int{}}
-	if ip == "" || strings.ContainsAny(ip, "/?@#\r\n\x00 ") {
-		res.Message = "valid IP address is required"
-		return res
-	}
-	if parsed := net.ParseIP(ip); parsed != nil && parsed.IsLinkLocalUnicast() {
-		res.Message = "link-local address blocked"
+	if err := camnet.ValidateCameraHost(ip, false); err != nil {
+		res.Message = err.Error()
 		return res
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -883,14 +888,27 @@ func TestStream(ctx context.Context, ffprobeBin, streamURL string) *StreamTestRe
 
 	if ffprobePath, err := exec.LookPath(ffprobeBin); err == nil {
 		args := []string{"-v", "quiet", "-nostdin", "-protocol_whitelist", "rtsp,rtsps,rtp,tcp,udp,http,https,tls,rtmp,crypto", "-print_format", "json", "-show_streams"}
-		if strings.HasPrefix(strings.ToLower(cleanURL), "rtsp://") {
+		lowURL := strings.ToLower(cleanURL)
+		if strings.HasPrefix(lowURL, "rtsp://") || strings.HasPrefix(lowURL, "rtsps://") {
 			args = append(args, "-rtsp_transport", "tcp", "-timeout", "6000000")
 		}
 		args = append(args, "-i", cleanURL)
-		out, err := exec.CommandContext(probeCtx, ffprobePath, args...).Output()
+		cmd := exec.CommandContext(probeCtx, ffprobePath, args...)
+		cmd.WaitDelay = 2 * time.Second
+		stdout, pErr := cmd.StdoutPipe()
+		var out []byte
+		if pErr == nil {
+			pErr = cmd.Start()
+			if pErr == nil {
+				out, pErr = io.ReadAll(io.LimitReader(stdout, 2<<20))
+				if wErr := cmd.Wait(); wErr != nil && pErr == nil {
+					pErr = wErr
+				}
+			}
+		}
 		res.LatencyMs = time.Since(start).Milliseconds()
-		if err != nil {
-			res.Error = "ffprobe failed: " + camnet.RedactURLCreds(err.Error())
+		if pErr != nil {
+			res.Error = "ffprobe failed: " + camnet.RedactURLCreds(pErr.Error())
 			return res
 		}
 		var parsed struct {

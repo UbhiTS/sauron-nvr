@@ -268,9 +268,10 @@ func PushCameraEncoderConfig(ctx context.Context, cam *models.Camera, rec models
 		}
 		br := int(math.Round(rec.BitrateMbps * 1000.0))
 		if br <= 0 {
-			br = max(caps.MaxBitrateKbps, 6144)
 			if caps.MaxBitrateKbps > 0 {
 				br = caps.MaxBitrateKbps
+			} else {
+				br = 6144
 			}
 		}
 		if sameRes && caps.MaxBitrateKbps > 0 && br >= caps.MaxBitrateKbps-90 {

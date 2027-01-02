@@ -254,8 +254,12 @@ func TestStoreWALAndCRUD(t *testing.T) {
 		t.Fatalf("ListRecordedDays failed: %+v err=%v", days, err)
 	}
 
+	if qc, err := st.QuickCheck(); err != nil || qc != "ok" {
+		t.Fatalf("QuickCheck failed: qc=%q err=%v", qc, err)
+	}
+
 	// Verify startup migration auto-repairs legacy XML-escaped &amp; URLs in SQLite
-	_, err = st.db.Exec(`UPDATE cameras SET main_url = 'rtsp://192.168.2.210:554/cam/realmonitor?channel=1&amp;subtype=0', sub_url = 'rtsp://192.168.2.210:554/cam/realmonitor?channel=1&amp;subtype=1' WHERE id = 'driveway'`)
+	_, err = st.db.Exec(`UPDATE cameras SET main_url = 'rtsp://192.168.50.10:554/cam/realmonitor?channel=1&amp;subtype=0', sub_url = 'rtsp://192.168.50.10:554/cam/realmonitor?channel=1&amp;subtype=1' WHERE id = 'driveway'`)
 	if err != nil {
 		t.Fatalf("inject &amp; failed: %v", err)
 	}

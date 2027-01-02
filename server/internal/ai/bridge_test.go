@@ -22,7 +22,8 @@ func TestBridgeRespectsCanRunLocalAIGate(t *testing.T) {
 		atomic.AddInt32(&hits, 1)
 		switch r.URL.Path {
 		case "/health":
-			_ = json.NewEncoder(w).Encode(WorkerHealth{OK: true, Provider: "cpu-onnx", ModelsLoaded: true, Ready: true})
+			// Match real sauron_ai.py schema where modelsLoaded is a string array.
+			_, _ = w.Write([]byte(`{"ok":true,"provider":"cpu-onnx","modelsLoaded":["yolov8n.onnx"],"ready":true}`))
 		case "/detect":
 			_ = json.NewEncoder(w).Encode(DetectResponse{
 				Detections: []Detection{
@@ -65,12 +66,47 @@ func TestBridgeRespectsCanRunLocalAIGate(t *testing.T) {
 
 	// 2. Local AI Host mode (canRunLocalAi = true): calls AI worker & stores detected class!
 	aiBridge := NewBridge(fakeAI.URL, true, filepath.Join(dir, "thumbs"), store)
-	if h := aiBridge.Health(context.Background()); !h.Ready || h.Provider != "cpu-onnx" {
-		t.Fatalf("expected healthy AI worker, got %+v", h)
+	h := aiBridge.Health(context.Background())
+	if !h.Ready || h.Provider != "cpu-onnx" || !h.ModelsLoaded || len(h.Models) != 1 || h.Models[0] != "yolov8n.onnx" {
+		t.Fatalf("expected healthy AI worker with decoded models list, got %+v", h)
 	}
 	evAI, err := aiBridge.HandleMotionTrigger(context.Background(), cam, "CellMotionDetector", fakeJPEG)
 	if err != nil || evAI == nil || evAI.Category != "person" || evAI.Provider != "cpu-onnx" {
 		t.Fatalf("expected AI-labeled person event, got %+v err=%v", evAI, err)
+	}
+}
+
+func TestWorkerHealthUnmarshalBoolAndListAndErrorStatus(t *testing.T) {
+	var hList WorkerHealth
+	if err := json.Unmarshal([]byte(`{"ok":true,"provider":"cuda","modelsLoaded":["yolo","face"],"ready":true}`), &hList); err != nil {
+		t.Fatal(err)
+	}
+	if !hList.ModelsLoaded || len(hList.Models) != 2 || !hList.Ready {
+		t.Fatalf("unexpected list decode: %+v", hList)
+	}
+	var hEmpty WorkerHealth
+	if err := json.Unmarshal([]byte(`{"ok":true,"provider":"standby","modelsLoaded":[],"ready":false}`), &hEmpty); err != nil {
+		t.Fatal(err)
+	}
+	if hEmpty.ModelsLoaded || len(hEmpty.Models) != 0 {
+		t.Fatalf("unexpected empty list decode: %+v", hEmpty)
+	}
+	var hBool WorkerHealth
+	if err := json.Unmarshal([]byte(`{"ok":true,"provider":"cpu","modelsLoaded":true,"ready":true}`), &hBool); err != nil {
+		t.Fatal(err)
+	}
+	if !hBool.ModelsLoaded {
+		t.Fatalf("expected legacy bool decode: %+v", hBool)
+	}
+
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"ok":false,"ready":false}`))
+	}))
+	defer errSrv.Close()
+	b := NewBridge(errSrv.URL, true, "", nil)
+	if h := b.Health(context.Background()); h.Ready || h.OK {
+		t.Fatalf("expected 503 health response to report Ready=false, got %+v", h)
 	}
 }
 
@@ -98,7 +134,7 @@ func TestMotionEventTrackerCoalescingAndDuration(t *testing.T) {
 	})
 	tracker.nowFn = func() time.Time { return now }
 
-	cam := models.Camera{ID: "lorex-1", Name: "Backyard Left", SubURL: "rtsp://192.168.2.210/sub"}
+	cam := models.Camera{ID: "cam-rear", Name: "Rear Yard", SubURL: "rtsp://192.168.50.10/sub"}
 
 	// 1. Tight Start at T+0 -> Stop at T+2s -> MUST record exact 2s duration (no 4s/5s artificial floor!)
 	start1 := now

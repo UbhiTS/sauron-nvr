@@ -49,7 +49,6 @@ func TestBuildYAMLHardenedAndPreservesCustomStreams(t *testing.T) {
 		Go2RTCWebRTC: 8555,
 	}
 	mgr := NewManager(cfg)
-	mgr.vaapiProbeFn = func() bool { return false }
 
 	cams := []models.Camera{
 		{
@@ -69,8 +68,8 @@ func TestBuildYAMLHardenedAndPreservesCustomStreams(t *testing.T) {
 		t.Fatalf("BuildYAML failed: %v", err)
 	}
 	s := string(out)
-	if strings.Contains(s, "&amp;") || strings.Contains(s, "origin:") || strings.Contains(s, "evil-exec") || strings.Contains(s, "exec:") {
-		t.Fatalf("expected hardened YAML without &amp;, origin:*, or exec:, got:\n%s", s)
+	if strings.Contains(s, "&amp;") || strings.Contains(s, "origin:") || strings.Contains(s, "evil-exec") || strings.Contains(s, "exec:") || strings.Contains(s, "#video=h264") {
+		t.Fatalf("expected hardened YAML without &amp;, origin:*, exec:, or #video=h264, got:\n%s", s)
 	}
 	for _, want := range []string{
 		"127.0.0.1:1984",
@@ -80,7 +79,6 @@ func TestBuildYAMLHardenedAndPreservesCustomStreams(t *testing.T) {
 		"front-porch_sub",
 		"channel=1&subtype=0",
 		"ffmpeg:front-porch#audio=aac#raw=-ar 48000 -ac 2",
-		"ffmpeg:front-porch_sub#video=h264#raw=-threads 1",
 		":8555",
 	} {
 		if !strings.Contains(s, want) {
@@ -88,12 +86,12 @@ func TestBuildYAMLHardenedAndPreservesCustomStreams(t *testing.T) {
 		}
 	}
 
-	// Verify streamSourcesFor matrix & SDP audio parsing
-	if got := strings.Join(streamSourcesFor("cam1_sub", "rtsp://192.168.2.210/sub", true, true, true), "|"); got != "rtsp://192.168.2.210/sub|ffmpeg:cam1_sub#video=h264#hardware" {
-		t.Fatalf("unexpected hw _sub sources: %s", got)
+	// Verify streamSourcesFor matrix & SDP audio parsing (no video transcoding fallback!)
+	if got := strings.Join(streamSourcesFor("cam1_sub", "rtsp://192.168.50.10/sub", true, true), "|"); got != "rtsp://192.168.50.10/sub" {
+		t.Fatalf("unexpected _sub sources (must pass through native video only): %s", got)
 	}
-	if got := strings.Join(streamSourcesFor("cam1", "rtsp://192.168.2.210/main", true, false, false), "|"); got != "rtsp://192.168.2.210/main|ffmpeg:cam1#audio=aac#raw=-ar 48000 -ac 2" {
-		t.Fatalf("unexpected sw main audio sources (must NOT emit #video=h264): %s", got)
+	if got := strings.Join(streamSourcesFor("cam1", "rtsp://192.168.50.10/main", true, false), "|"); got != "rtsp://192.168.50.10/main|ffmpeg:cam1#audio=aac#raw=-ar 48000 -ac 2" {
+		t.Fatalf("unexpected main audio sources (must NOT emit #video=h264): %s", got)
 	}
 	if info := ParseSDPAudioInfo("v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\n"); info.HasAudio || info.IsAAC {
 		t.Fatalf("expected video-only SDP, got %+v", info)
@@ -108,18 +106,18 @@ func TestBuildYAMLHardenedAndPreservesCustomStreams(t *testing.T) {
 	// Verify SyncConfig audio auto-probe + 0o600 file perms
 	mgr.audioProbeFn = func(_ context.Context, rawURL string) (AudioInfo, bool) {
 		switch {
-		case strings.Contains(rawURL, "207"):
+		case strings.Contains(rawURL, ".11:"):
 			return AudioInfo{HasAudio: false, IsAAC: false}, true
-		case strings.Contains(rawURL, "212"):
+		case strings.Contains(rawURL, ".12:"):
 			return AudioInfo{HasAudio: true, IsAAC: true}, true
 		default:
 			return AudioInfo{HasAudio: true, IsAAC: false}, true
 		}
 	}
 	err = mgr.SyncConfig([]models.Camera{
-		{ID: "cam-video-only", MainURL: "rtsp://192.168.2.207:554/main", SubURL: "rtsp://192.168.2.207:554/sub", Recording: models.CameraRecording{Audio: true}},
-		{ID: "cam-native-aac", MainURL: "rtsp://192.168.2.212:554/main", SubURL: "rtsp://192.168.2.212:554/sub", Recording: models.CameraRecording{Audio: true}},
-		{ID: "cam-with-audio", MainURL: "rtsp://192.168.2.210:554/main", SubURL: "rtsp://192.168.2.210:554/sub", Recording: models.CameraRecording{Audio: true}},
+		{ID: "cam-video-only", MainURL: "rtsp://192.168.50.11:554/main", SubURL: "rtsp://192.168.50.11:554/sub", Recording: models.CameraRecording{Audio: true}},
+		{ID: "cam-native-aac", MainURL: "rtsp://192.168.50.12:554/main", SubURL: "rtsp://192.168.50.12:554/sub", Recording: models.CameraRecording{Audio: true}},
+		{ID: "cam-with-audio", MainURL: "rtsp://192.168.50.10:554/main", SubURL: "rtsp://192.168.50.10:554/sub", Recording: models.CameraRecording{Audio: true}},
 	})
 	if err != nil {
 		t.Fatalf("SyncConfig failed: %v", err)
@@ -133,7 +131,7 @@ func TestBuildYAMLHardenedAndPreservesCustomStreams(t *testing.T) {
 	if strings.Contains(ws, "ffmpeg:cam-video-only#audio=aac") || strings.Contains(ws, "ffmpeg:cam-native-aac#audio=aac") || strings.Contains(ws, "cam-with-audio_sub#audio=aac") {
 		t.Fatalf("unexpected #audio=aac transcoder:\n%s", ws)
 	}
-	if !mgr.HasNativeAAC("rtsp://192.168.2.212:554/main") || mgr.HasNativeAAC("rtsp://192.168.2.210:554/main") {
+	if !mgr.HasNativeAAC("rtsp://192.168.50.12:554/main") || mgr.HasNativeAAC("rtsp://192.168.50.10:554/main") {
 		t.Fatalf("unexpected HasNativeAAC results")
 	}
 	if !strings.Contains(ws, "ffmpeg:cam-with-audio#audio=aac#raw=-ar 48000 -ac 2") {
@@ -147,10 +145,9 @@ func TestBuildYAMLCustomListenAddresses(t *testing.T) {
 		Go2RTCWebRTC: 8555,
 	}
 	mgr := NewManager(cfg)
-	mgr.vaapiProbeFn = func() bool { return false }
 
 	out, err := mgr.BuildYAML([]models.Camera{
-		{ID: "cam1", Name: "Front Left", MainURL: "rtsp://192.168.2.211:554/cam/realmonitor?channel=1&subtype=0", SubURL: "rtsp://192.168.2.211:554/cam/realmonitor?channel=1&subtype=1"},
+		{ID: "cam1", Name: "North Gate", MainURL: "rtsp://192.168.50.14:554/cam/realmonitor?channel=1&subtype=0", SubURL: "rtsp://192.168.50.14:554/cam/realmonitor?channel=1&subtype=1"},
 		{ID: "evil-exec", MainURL: "exec:sh -c id"},
 	})
 	if err != nil {
@@ -165,11 +162,37 @@ func TestBuildYAMLCustomListenAddresses(t *testing.T) {
 			t.Fatalf("expected YAML to contain %q, got:\n%s", want, s)
 		}
 	}
-	if sd, ok := mgr.resolveHAStream("front_left_camera"); !ok || sd != "cam1_sub" {
-		t.Fatalf("expected front_left_camera -> cam1_sub, got %q (%v)", sd, ok)
+	if sd, ok := mgr.resolveHAStream("north_gate_camera"); !ok || sd != "cam1_sub" {
+		t.Fatalf("expected north_gate_camera -> cam1_sub, got %q (%v)", sd, ok)
 	}
-	if hd, ok := mgr.resolveHAStream("front_left_camera_hd"); !ok || hd != "cam1" {
-		t.Fatalf("expected front_left_camera_hd -> cam1, got %q (%v)", hd, ok)
+	if hd, ok := mgr.resolveHAStream("north_gate_camera_hd"); !ok || hd != "cam1" {
+		t.Fatalf("expected north_gate_camera_hd -> cam1, got %q (%v)", hd, ok)
+	}
+}
+
+func TestWSOriginAndSnapTargetGuards(t *testing.T) {
+	for _, badOrig := range []string{"null", "file:///etc/passwd", "https://evil.example.com"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/stream/mse?src=cam1", nil)
+		req.Host = "192.168.50.5:8090"
+		req.Header.Set("Origin", badOrig)
+		if isAllowedWSOrigin(req) {
+			t.Fatalf("expected WS Origin %q rejected", badOrig)
+		}
+	}
+	for _, goodOrig := range []string{"", "file://", "file://com.sauron.nvr.tv", "file://com.sauron.nvr.tv-webos", "http://192.168.50.5:8090", "http://nvr.local:8090"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/stream/mse?src=cam1", nil)
+		req.Host = "192.168.50.5:8090"
+		req.Header.Set("Origin", goodOrig)
+		if !isAllowedWSOrigin(req) {
+			t.Fatalf("expected WS Origin %q allowed", goodOrig)
+		}
+	}
+	mgr := NewManager(&config.Config{})
+	if tgt := mgr.buildSnapTarget(models.Camera{SnapshotURL: "http://127.0.0.1:1984/api/config"}); tgt != nil {
+		t.Fatalf("expected loopback snapshot URL blocked by default, got %+v", tgt)
+	}
+	if tgt := mgr.buildSnapTarget(models.Camera{SnapshotURL: "http://169.254.169.254/latest/meta-data/"}); tgt != nil {
+		t.Fatalf("expected link-local snapshot URL blocked, got %+v", tgt)
 	}
 }
 
@@ -508,7 +531,7 @@ func TestNativeHTTPSnapshotAndLeakProofFFmpegFallback(t *testing.T) {
 	defer go2rtcSrv.Close()
 
 	mgr := NewManager(&config.Config{Go2RTCAPIURL: go2rtcSrv.URL, Go2RTCRTSPAddr: "127.0.0.1:8554"})
-	mgr.vaapiProbeFn = func() bool { return false }
+	mgr.allowLoopbackSnap = true
 	mgr.audioProbeFn = nil
 	mgr.running = true
 	var lastFFmpegURL string
@@ -519,9 +542,9 @@ func TestNativeHTTPSnapshotAndLeakProofFFmpegFallback(t *testing.T) {
 	}
 
 	_, err := mgr.BuildYAML([]models.Camera{{
-		ID: "lorex-1", SnapshotURL: camSrv.URL + "/cgi-bin/snapshot.cgi?channel=1",
+		ID: "cam-a", SnapshotURL: camSrv.URL + "/cgi-bin/snapshot.cgi?channel=1",
 		Username: "admin", Password: "secret",
-		MainURL: "rtsp://192.168.2.210:554/main", SubURL: "rtsp://192.168.2.210:554/sub",
+		MainURL: "rtsp://192.168.50.10:554/main", SubURL: "rtsp://192.168.50.10:554/sub",
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -529,7 +552,7 @@ func TestNativeHTTPSnapshotAndLeakProofFFmpegFallback(t *testing.T) {
 
 	// 1. Primary path: Native HTTP Digest CGI JPEG (0 ffmpeg, 0 go2rtc /api/frame.jpeg!)
 	rec := httptest.NewRecorder()
-	mgr.HandleSnapshot(rec, httptest.NewRequest(http.MethodGet, "/api/stream/snapshot?src=lorex-1_sub", nil))
+	mgr.HandleSnapshot(rec, httptest.NewRequest(http.MethodGet, "/api/stream/snapshot?src=cam-a_sub", nil))
 	if rec.Code != http.StatusOK || atomic.LoadInt32(&cgiHits) != 2 || atomic.LoadInt32(&ffmpegHits) != 0 || atomic.LoadInt32(&go2rtcFrameHits) != 0 {
 		t.Fatalf("expected Tier 1 native CGI snapshot (0 ffmpeg, 0 go2rtc), got code=%d cgi=%d ff=%d g2=%d",
 			rec.Code, cgiHits, ffmpegHits, go2rtcFrameHits)
@@ -542,13 +565,13 @@ func TestNativeHTTPSnapshotAndLeakProofFFmpegFallback(t *testing.T) {
 	mgr.snapMu.Unlock()
 
 	rec2 := httptest.NewRecorder()
-	mgr.HandleSnapshot(rec2, httptest.NewRequest(http.MethodGet, "/api/stream/snapshot?src=lorex-1", nil))
+	mgr.HandleSnapshot(rec2, httptest.NewRequest(http.MethodGet, "/api/stream/snapshot?src=cam-a", nil))
 	if rec2.Code != http.StatusOK || atomic.LoadInt32(&ffmpegHits) != 1 || atomic.LoadInt32(&go2rtcFrameHits) != 0 {
 		t.Fatalf("expected Tier 2 Go-owned ffmpeg fallback (0 go2rtc /api/frame.jpeg!), got code=%d ff=%d g2=%d",
 			rec2.Code, ffmpegHits, go2rtcFrameHits)
 	}
-	if !strings.HasSuffix(lastFFmpegURL, "/lorex-1") {
-		t.Fatalf("expected Tier 2 fallback to honor exact requested main tier /lorex-1 (never silent downgrade), got %q", lastFFmpegURL)
+	if !strings.HasSuffix(lastFFmpegURL, "/cam-a") {
+		t.Fatalf("expected Tier 2 fallback to honor exact requested main tier /cam-a (never silent downgrade), got %q", lastFFmpegURL)
 	}
 
 	// 3. Flat-gray mid-GOP concealment JPEG MUST be detected and rejected!
@@ -570,7 +593,7 @@ func TestGetStreamsRedactsEmbeddedCredentials(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/streams" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"cam1":{"producers":[{"url":"rtsp://admin:TopSecret99@192.168.2.210:554/main","source":"ffmpeg:rtsp://admin:TopSecret99@192.168.2.210:554/main#audio=aac"}]}}`))
+			_, _ = w.Write([]byte(`{"cam1":{"producers":[{"url":"rtsp://admin:TopSecret99@192.168.50.10:554/main","source":"ffmpeg:rtsp://admin:TopSecret99@192.168.50.10:554/main#audio=aac"}]}}`))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)

@@ -90,9 +90,6 @@ html, body {
 }
 .video-stage.grid-1 .cam-cell { width: 100%; height: 100%; border: 0; cursor: pointer; }
 .video-stage.grid-1 .cam-cell.is-zoomed { cursor: move; }
-.video-stage.grid-2 .cam-cell { width: 50%; height: 100%; }
-.video-stage.grid-3 .cam-cell { width: 50%; height: 50%; }
-.video-stage.grid-3 .cam-cell:first-child { width: 100%; height: 50%; }
 .video-stage.grid-4 .cam-cell { width: 50%; height: 50%; }
 .video-stage.grid-9 .cam-cell { width: 33.3333%; height: 33.3333%; }
 .video-stage.grid-16 .cam-cell { width: 25%; height: 25%; }
@@ -206,12 +203,10 @@ html, body {
 }
 .cam-name-pill > * + * { margin-left: 7px; }
 /* Keep full-height camera labels above the timeline without resizing the video. */
-.tv-canvas:not(.bar-hidden) .video-stage.grid-1 .cam-name-pill,
-.tv-canvas:not(.bar-hidden) .video-stage.grid-2 .cam-name-pill {
+.tv-canvas:not(.bar-hidden) .video-stage.grid-1 .cam-name-pill {
   -webkit-transform: translate3d(10px, -138px, 0); transform: translate3d(10px, -138px, 0);
 }
 .tv-canvas:not(.bar-hidden) .video-stage.grid-4 .cam-cell:nth-child(n+3) .cam-name-pill,
-.tv-canvas:not(.bar-hidden) .video-stage.grid-3 .cam-cell:nth-child(n+2) .cam-name-pill,
 .tv-canvas:not(.bar-hidden) .video-stage.grid-9 .cam-cell:nth-child(n+7) .cam-name-pill,
 .tv-canvas:not(.bar-hidden) .video-stage.grid-16 .cam-cell:nth-child(n+13) .cam-name-pill { opacity: 0; }
 

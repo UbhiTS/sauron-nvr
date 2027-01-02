@@ -60,15 +60,27 @@ type Store struct {
 	recStatsAt    time.Time
 }
 
+func sqliteFileURI(absPath, rawQuery string) string {
+	slash := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	return (&url.URL{Scheme: "file", Path: slash, RawQuery: rawQuery}).String()
+}
+
 // Open initializes SQLite in WAL mode, migrates schema/indexes, and opens a concurrent reader pool.
 func Open(path string) (*Store, error) {
 	isMem := path == ":memory:" || strings.Contains(path, "mode=memory")
+	writerDSN := path
 	if !isMem && !strings.HasPrefix(path, "file:") {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
 		}
+		if abs, err := filepath.Abs(path); err == nil {
+			writerDSN = sqliteFileURI(abs, "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=wal_autocheckpoint(400)&_pragma=journal_size_limit(2097152)")
+		}
 	}
-	wdb, err := sql.Open("sqlite", path)
+	wdb, err := sql.Open("sqlite", writerDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -84,6 +96,9 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
 		}
 	}
+	if !isMem && !strings.HasPrefix(path, "file:") {
+		_ = os.Chmod(path, 0o600)
+	}
 
 	s := &Store{path: path, db: wdb, rdb: wdb, knownDates: map[string]struct{}{}}
 	s.camerasRev.Store(1)
@@ -96,7 +111,7 @@ func Open(path string) (*Store, error) {
 	}
 	if !isMem && !strings.HasPrefix(path, "file:") {
 		if abs, err := filepath.Abs(path); err == nil {
-			dsn := "file:" + filepath.ToSlash(abs) + "?_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)"
+			dsn := sqliteFileURI(abs, "_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)")
 			if rdb, err := sql.Open("sqlite", dsn); err == nil {
 				rdb.SetMaxOpenConns(4)
 				rdb.SetMaxIdleConns(4)
@@ -142,6 +157,11 @@ func (s *Store) CheckpointPassive() error {
 func (s *Store) JournalMode() (string, error) {
 	var mode string
 	return mode, s.db.QueryRow("PRAGMA journal_mode;").Scan(&mode)
+}
+
+func (s *Store) QuickCheck() (string, error) {
+	var res string
+	return res, s.rdb.QueryRow("PRAGMA quick_check(1);").Scan(&res)
 }
 
 func (s *Store) Revisions() (uint64, uint64, uint64) {

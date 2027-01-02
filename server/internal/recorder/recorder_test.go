@@ -266,25 +266,25 @@ func TestInspectMP4FaststartAndActiveSnapLeakCleanup(t *testing.T) {
 
 func TestDesiredStreamTierHotSwitchAndHealth(t *testing.T) {
 	camDual := models.Camera{
-		ID: "lorex-1", MainURL: "rtsp://192.168.2.210/main", SubURL: "rtsp://192.168.2.210/sub",
+		ID: "cam-a", MainURL: "rtsp://192.168.50.10/main", SubURL: "rtsp://192.168.50.10/sub",
 		Recording: models.CameraRecording{Mode: "smart-dual", StreamTier: "dual"},
 	}
 	if specs := DesiredWorkerSpecs(camDual); len(specs) != 2 {
 		t.Fatalf("expected 2 dual worker specs, got %+v", specs)
 	}
 	// Unsafe camera ID with path traversal / strftime % MUST be rejected
-	if specs := DesiredWorkerSpecs(models.Camera{ID: "../evil%Y", MainURL: "rtsp://192.168.2.210/main", Recording: models.CameraRecording{Mode: "continuous"}}); len(specs) != 0 {
+	if specs := DesiredWorkerSpecs(models.Camera{ID: "../evil%Y", MainURL: "rtsp://192.168.50.10/main", Recording: models.CameraRecording{Mode: "continuous"}}); len(specs) != 0 {
 		t.Fatalf("expected unsafe cam ID rejected, got %+v", specs)
 	}
 
 	mgr := NewManager(&config.Config{DisableRec: true, SegmentMinutes: 5, RecordingDir: t.TempDir()}, nil, nil)
 	mainCtx, cancelMain := context.WithCancel(context.Background())
 	subCtx, cancelSub := context.WithCancel(context.Background())
-	mgr.workers["lorex-1:main"] = &activeWorker{cancel: cancelMain, camID: "lorex-1", tier: "main", streamName: "lorex-1", mode: "smart-dual", segMin: 5, recDir: mgr.recordingDir, mainURL: camDual.MainURL, subURL: camDual.SubURL, running: true, runningSince: time.Now().Add(-10 * time.Second), consecutiveFails: 1}
-	mgr.workers["lorex-1:sub"] = &activeWorker{cancel: cancelSub, camID: "lorex-1", tier: "sub", streamName: "lorex-1_sub", mode: "smart-dual", segMin: 5, recDir: mgr.recordingDir, mainURL: camDual.MainURL, subURL: camDual.SubURL}
+	mgr.workers["cam-a:main"] = &activeWorker{cancel: cancelMain, camID: "cam-a", tier: "main", streamName: "cam-a", mode: "smart-dual", segMin: 5, recDir: mgr.recordingDir, mainURL: camDual.MainURL, subURL: camDual.SubURL, running: true, runningSince: time.Now().Add(-10 * time.Second), consecutiveFails: 1}
+	mgr.workers["cam-a:sub"] = &activeWorker{cancel: cancelSub, camID: "cam-a", tier: "sub", streamName: "cam-a_sub", mode: "smart-dual", segMin: 5, recDir: mgr.recordingDir, mainURL: camDual.MainURL, subURL: camDual.SubURL}
 
 	// Health auto-recovers after >=8s stable run
-	if h := mgr.CameraHealth("lorex-1"); h.HealthyWorkers != 2 || h.FailingWorkers != 0 {
+	if h := mgr.CameraHealth("cam-a"); h.HealthyWorkers != 2 || h.FailingWorkers != 0 {
 		t.Fatalf("expected auto-recovery after 8s run, got %+v", h)
 	}
 
@@ -300,22 +300,22 @@ func TestDesiredStreamTierHotSwitchAndHealth(t *testing.T) {
 
 	// Stall watchdog MUST verify live disk mtime before bouncing a healthy worker!
 	now := time.Now()
-	liveDir := filepath.Join(mgr.recordingDir, now.Format("2006"), now.Format("01"), now.Format("02"), "lorex-1")
+	liveDir := filepath.Join(mgr.recordingDir, now.Format("2006"), now.Format("01"), now.Format("02"), "cam-a")
 	_ = os.MkdirAll(liveDir, 0o755)
 	_ = os.WriteFile(filepath.Join(liveDir, now.Format("15-04-05")+".mp4"), []byte("live-writing-data"), 0o644)
 	bounced := false
 	mgr.mu.Lock()
-	mgr.lastSegmentWrite["lorex-1:main"] = now.Add(-10 * time.Minute)
-	mgr.workers["lorex-1:main"].runningSince = now.Add(-10 * time.Minute)
-	mgr.workers["lorex-1:main"].attemptCancel = func() { bounced = true }
+	mgr.lastSegmentWrite["cam-a:main"] = now.Add(-10 * time.Minute)
+	mgr.workers["cam-a:main"].runningSince = now.Add(-10 * time.Minute)
+	mgr.workers["cam-a:main"].attemptCancel = func() { bounced = true }
 	mgr.mu.Unlock()
 	mgr.checkStalledWorkers()
 	if bounced || mgr.stallRestarts.Load() != 0 {
 		t.Fatalf("stall watchdog falsely bounced active worker with fresh disk file!")
 	}
 	subBounced := false
-	mgr.workers["lorex-1:sub"] = &activeWorker{
-		camID: "lorex-1", tier: "sub", recDir: mgr.recordingDir, running: true,
+	mgr.workers["cam-a:sub"] = &activeWorker{
+		camID: "cam-a", tier: "sub", recDir: mgr.recordingDir, running: true,
 		runningSince: now.Add(-10 * time.Minute), attemptCancel: func() { subBounced = true },
 	}
 	mgr.checkStalledWorkers()

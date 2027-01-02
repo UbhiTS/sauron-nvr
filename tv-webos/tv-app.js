@@ -4,8 +4,7 @@
 (function () {
   "use strict";
 
-  var TV_APP_VERSION = "v1.18.1";
-  var DEFAULT_SERVER = "";
+  var TV_APP_VERSION = "v1.19.0";
   var MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
   var MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   var PALETTE = ["#f59e0b", "#fb7185", "#34d399", "#c084fc", "#fb923c", "#facc15", "#f472b6", "#a3e635", "#2dd4bf", "#818cf8", "#f87171", "#fde047", "#67e8f9", "#e879f9", "#4ade80", "#fdba74"];
@@ -117,7 +116,7 @@
     serverStatusMsg: "", serverStatusOk: false, discoveredServers: [],
     cameras: [], camById: {}, sortedCameras: [], camColorMap: {},
     exportDir: "/data/saved",
-    recordedDays: [], timelineDayCache: {}, timelineDayOrder: [], timelineSegments: [], timelineEvents: [],
+    recordedDays: [], timelineDayCache: {}, timelineDayOrder: [], timelineSegments: [], timelineEvents: [], lastSegmentStart: null,
     searchEvents: [], people: [], peopleLoaded: false, storageLoaded: false, daysLoaded: false, daysDirty: false,
     selectedCamIds: [], soloOrder: [], layoutPreset: "16", preferredGrid: "16",
     layoutCameraSets: { "4": [], "9": [], "16": [] }, layoutPrefsUpdatedAtMs: 0,
@@ -772,7 +771,6 @@
     var cands = [];
     if (window.location && /^https?:$/i.test(window.location.protocol) && window.location.host) cands.push(window.location.protocol + "//" + window.location.host);
     var saved = getSavedServerUrl(); if (saved) cands.push(saved);
-    if (DEFAULT_SERVER) cands.push(DEFAULT_SERVER);
     var seen = {}, uniq = [];
     for (var i = 0; i < cands.length; i++) { var u = normalizeServerUrl(cands[i]); if (u && !seen[u]) { seen[u] = 1; uniq.push(u); } }
     var left = uniq.length, res = new Array(left);
@@ -817,6 +815,13 @@
     clearTimeout(state.framePulseTimer); clearTimeout(state.toastTimer); clearTimeout(state.scrubBubbleTimer);
     destroyAllPlayers(); clearTileMap();
     if (state.frameBank) state.frameBank.clear();
+    if (rafState.scrubId) { cancelAnimationFrame(rafState.scrubId); rafState.scrubId = 0; }
+    if (rafState.hoverId) { cancelAnimationFrame(rafState.hoverId); rafState.hoverId = 0; }
+    if (rafState.hoverMoveId) { cancelAnimationFrame(rafState.hoverMoveId); rafState.hoverMoveId = 0; }
+    if (rafState.panId) { cancelAnimationFrame(rafState.panId); rafState.panId = 0; }
+    if (rafState.dragId) { cancelAnimationFrame(rafState.dragId); rafState.dragId = 0; }
+    if (rafState.wheelId) { cancelAnimationFrame(rafState.wheelId); rafState.wheelId = 0; }
+    if (rafState.vidWheelId) { cancelAnimationFrame(rafState.vidWheelId); rafState.vidWheelId = 0; }
     state = initialState();
     if (url) initPreferences(url);
     rafState.lastHoverTarget = null;
@@ -1325,6 +1330,11 @@
             if (ok) revealSolo(); else clearSoloTransition();
             markSeekTileReady(id);
           },
+          onError: function (msg) {
+            if (st.video !== video) return;
+            clearSoloTransition();
+            if (msg) showToast(msg, "amber");
+          },
           onTimeUpdate: function (sec) {
             if (state.mode !== "playback" || !state.playing || state.frameStepping || state.seekPending) return;
             if (sec >= 86400 && (state.playbackDateIso || state.selectedDateIso) < todayIso() && maybeAutoAdvancePlaybackWindow(sec) === "day-changed") { syncPlaybackSeek(); return; }
@@ -1475,8 +1485,9 @@
       if (id && ids.indexOf(id) < 0 && getCam(id)) ids.push(id);
     }
     if (ids.length && (state.eventFocus || !isSingleCam() || ids[0] !== state.selectedCamIds[0])) {
+      var prevCams = state.eventFocus && state.eventFocus.prevSelectedCams ? state.eventFocus.prevSelectedCams.slice() : state.selectedCamIds.slice();
       if (!state.eventFocus) rememberGrid();
-      state.eventFocus = { focusCamIds: ids, label: LAYOUT_NAMES[state.preferredGrid] };
+      state.eventFocus = { focusCamIds: ids, prevSelectedCams: prevCams, label: LAYOUT_NAMES[state.preferredGrid] };
       state.layoutPreset = layoutForCount(ids.length);
       state.selectedCamIds = ids.slice(); state.cameraZooms = {}; state.videoPanning = null;
     }

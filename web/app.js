@@ -3,7 +3,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "v1.18.1";
+  const APP_VERSION = "v1.19.0";
   const SPEEDS = [1, 2, 4, 8, 16, 0.5];
   const TL_ZOOMS = [[1440, "24h"], [360, "6h"], [60, "1h"], [15, "15m"], [5, "5m"], [1, "1m"]];
   const COMPUTE_STAGES = [
@@ -130,9 +130,9 @@
   };
   window.SauronPerf = SauronPerf;
 
-  let perfTab = "browser", perfFocusCam = "", perfFleetData = null, perfFleetErr = "", perfFleetInFlight = false, perfFleetPollTick = 0;
-  let perfRecData = null, perfRecErr = "", perfRecInFlight = false;
-  let perfSysData = null, perfSysErr = "", perfSysInFlight = false;
+  let perfTab = "browser", perfFocusCam = "", perfFleetData = null, perfFleetErr = "", perfFleetCtrl = null, perfFleetPollTick = 0;
+  let perfRecData = null, perfRecErr = "", perfRecCtrl = null;
+  let perfSysData = null, perfSysErr = "", perfSysCtrl = null;
   const perfSort = {
     browser: { key: "bps", dir: -1 },
     fleet: { key: "totalBps", dir: -1 },
@@ -190,56 +190,36 @@
     return "other";
   };
 
-  function pollPerfFleet(force) {
-    if (!perfDrawerOpen || (perfFleetInFlight && !force)) return;
-    perfFleetInFlight = true;
-    fetch("/api/v1/system/bandwidth", { credentials: "same-origin", cache: "no-store" })
+  function pollPerfEndpoint(url, force, getCtrl, setCtrl, onData, onErr) {
+    if (!perfDrawerOpen) return;
+    const prev = getCtrl();
+    if (prev) {
+      if (!force) return;
+      tryDo(() => prev.abort());
+    }
+    const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+    setCtrl(ac || {});
+    const timer = ac ? setTimeout(() => ac.abort(), 8000) : null;
+    fetch(url, { credentials: "same-origin", cache: "no-store", signal: ac ? ac.signal : undefined })
       .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
       .then((data) => {
-        perfFleetData = data;
-        perfFleetErr = "";
+        if (getCtrl() !== (ac || getCtrl())) return;
+        onData(data);
         if (perfDrawerOpen) renderPerfDrawer();
       })
       .catch((err) => {
-        perfFleetErr = err?.message || "Unavailable";
-        if (perfDrawerOpen) renderPerfDrawer();
+        if (err?.name === "AbortError" || !perfDrawerOpen) return;
+        onErr(err?.message || "Unavailable");
+        renderPerfDrawer();
       })
-      .finally(() => { perfFleetInFlight = false; });
+      .finally(() => {
+        if (timer) clearTimeout(timer);
+        if (!ac || getCtrl() === ac) setCtrl(null);
+      });
   }
-
-  function pollPerfRec(force) {
-    if (!perfDrawerOpen || (perfRecInFlight && !force)) return;
-    perfRecInFlight = true;
-    fetch("/api/v1/system/recording-stats", { credentials: "same-origin", cache: "no-store" })
-      .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
-      .then((data) => {
-        perfRecData = data;
-        perfRecErr = "";
-        if (perfDrawerOpen) renderPerfDrawer();
-      })
-      .catch((err) => {
-        perfRecErr = err?.message || "Unavailable";
-        if (perfDrawerOpen) renderPerfDrawer();
-      })
-      .finally(() => { perfRecInFlight = false; });
-  }
-
-  function pollPerfSys(force) {
-    if (!perfDrawerOpen || (perfSysInFlight && !force)) return;
-    perfSysInFlight = true;
-    fetch("/api/v1/system/metrics", { credentials: "same-origin", cache: "no-store" })
-      .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
-      .then((data) => {
-        perfSysData = data;
-        perfSysErr = "";
-        if (perfDrawerOpen) renderPerfDrawer();
-      })
-      .catch((err) => {
-        perfSysErr = err?.message || "Unavailable";
-        if (perfDrawerOpen) renderPerfDrawer();
-      })
-      .finally(() => { perfSysInFlight = false; });
-  }
+  const pollPerfFleet = (force) => pollPerfEndpoint("/api/v1/system/bandwidth", force, () => perfFleetCtrl, (v) => { perfFleetCtrl = v; }, (d) => { perfFleetData = d; perfFleetErr = ""; }, (e) => { perfFleetErr = e; });
+  const pollPerfRec = (force) => pollPerfEndpoint("/api/v1/system/recording-stats", force, () => perfRecCtrl, (v) => { perfRecCtrl = v; }, (d) => { perfRecData = d; perfRecErr = ""; }, (e) => { perfRecErr = e; });
+  const pollPerfSys = (force) => pollPerfEndpoint("/api/v1/system/metrics", force, () => perfSysCtrl, (v) => { perfSysCtrl = v; }, (d) => { perfSysData = d; perfSysErr = ""; }, (e) => { perfSysErr = e; });
 
   function buildPerfMiniSeriesSvg(opts) {
     const W = 280, H = 78, padT = 8, padB = 13, plotH = H - padT - padB;
@@ -524,7 +504,7 @@
 
       const compareNote = h265Count && h264Count
         ? `Active browser streams: H.265 avg ${fmtBps(bt.h265Bps / h265Count)} vs H.264 avg ${fmtBps(bt.h264Bps / h264Count)}`
-        : "Switch to NVR Fleet tab to compare all 14 cameras' 4K H.265 Main vs SD H.264 Sub side-by-side.";
+        : `Switch to NVR Fleet tab to compare ${state.cameras.length ? `all ${state.cameras.length} cameras'` : "all cameras'"} Main vs Sub streams side-by-side.`;
 
       const chartHtml = `<div class="perf-chart-card">
         <div class="row-b mono perf-chart-hdr">
@@ -777,11 +757,12 @@
         <div class="perf-stat-cell"><span class="t-xxs">SQLite DB / WAL</span><strong>${esc(fmtBytesShort(dbC.dbBytes))} / ${esc(fmtBytesShort(dbC.walBytes))}</strong><span class="t-xxs perf-sub">Wr waits: ${dbC.writerWaits || 0} (${dbC.writerWaitMs || 0}ms)</span></div>
         <div class="perf-stat-cell"><span class="t-xxs">Snap Cache</span><strong>${g2C.snapCacheEntries ?? 0} (${esc(fmtBytesShort(g2C.snapCacheBytes))})</strong><span class="t-xxs perf-sub">Hit ${snapPct} · HTTP ${g2C.snapNativeHTTP || 0} / FF ${g2C.snapFFmpegFallback || 0}</span></div>
         <div class="perf-stat-cell"><span class="t-xxs">Header / TL Cache</span><strong>${pbC.memoryEntries ?? 0}R / ${pbC.diskHits ?? 0}D / ${pbC.prewarmed ?? 0}W</strong><span class="t-xxs perf-sub">TL ${tlC.entries ?? 0}/${tlC.maxSize ?? 16} (${esc(fmtBytesShort(tlC.bytes))}) · Fr ${frC.hits || 0}h</span></div>
-        <div class="perf-stat-cell"><span class="t-xxs">Semaphores / Go</span><strong>H264 ${sem.h264InUse || 0}/${sem.h264Cap || 2} · Fr ${sem.frameInUse || 0}/${sem.frameCap || 3}</strong><span class="t-xxs perf-sub">Heap ${rt.heapAllocMb ?? "-"}M · GC ${rt.numGc ?? 0} (${rt.gcPauseTotalMs ?? 0}ms)</span></div>
+        <div class="perf-stat-cell"><span class="t-xxs">Semaphores / Go</span><strong>Frame ${sem.frameInUse || 0}/${sem.frameCap || 3}</strong><span class="t-xxs perf-sub">Heap ${rt.heapAllocMb ?? "-"}M · GC ${rt.numGc ?? 0} (${rt.gcPauseTotalMs ?? 0}ms)</span></div>
       </div>`;
 
+      const recWorkerCount = Number(perfFleetData?.totals?.recorderConsumers) || 0;
       const viewersHtml = `<div class="perf-section-box mono">
-        <div class="row-b perf-chart-hdr"><strong>Connected Viewers (${viewers.reduce((a, v) => a + (v.streamCount || 0), 0)} streams)</strong><span class="t-xxs">Excludes 28 local recorder workers</span></div>
+        <div class="row-b perf-chart-hdr"><strong>Connected Viewers (${viewers.reduce((a, v) => a + (v.streamCount || 0), 0)} streams)</strong><span class="t-xxs">Excludes ${recWorkerCount ? `${recWorkerCount} ` : ""}local recorder workers</span></div>
         ${viewers.length ? `<table class="perf-table mono"><thead><tr><th>Client</th><th>Proto</th><th>Streams</th><th>Egress</th></tr></thead><tbody>
           ${viewers.map((v) => {
             const list = (v.streams || []).slice(0, 4).join(", ") + ((v.streams || []).length > 4 ? ` +${v.streams.length - 4}` : "");
@@ -820,6 +801,10 @@
       railBtn.setAttribute("aria-pressed", String(perfDrawerOpen));
     }
     if (perfDrawerTimer) { clearInterval(perfDrawerTimer); perfDrawerTimer = null; }
+    if (!perfDrawerOpen) {
+      [perfFleetCtrl, perfRecCtrl, perfSysCtrl].forEach((c) => { if (c && typeof c.abort === "function") tryDo(() => c.abort()); });
+      perfFleetCtrl = perfRecCtrl = perfSysCtrl = null;
+    }
     window.SauronStreamPlayer?.setTelemetryEnabled?.(perfDrawerOpen);
     if (perfDrawerOpen) {
       perfFleetPollTick = 0;
@@ -1006,11 +991,14 @@
   }
   function normEvent(raw) {
     const id = String(raw.id || ""), cameraId = String(raw.cameraId || ""), cam = getCam(cameraId);
-    const startMs = Number(raw.startMs ?? 0), endMs = Number(raw.endMs ?? 0);
-    let startSec = Number(raw.startSec ?? -1);
+    const rawStartMs = Number(raw.startMs ?? 0), startMs = Number.isFinite(rawStartMs) ? rawStartMs : 0;
+    const rawEndMs = Number(raw.endMs ?? 0), endMs = Number.isFinite(rawEndMs) ? rawEndMs : 0;
+    const rawStartSec = Number(raw.startSec ?? -1);
+    let startSec = Number.isFinite(rawStartSec) ? rawStartSec : -1;
     if (startSec < 0 && startMs > 0) { const d = new Date(startMs); startSec = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds(); }
-    if (startSec < 0) startSec = 0;
-    const durationSec = Math.max(1, Number(raw.durationSec ?? (endMs > startMs ? Math.round((endMs - startMs) / 1000) : 1)));
+    if (!Number.isFinite(startSec) || startSec < 0) startSec = 0;
+    const rawDur = Number(raw.durationSec ?? (endMs > startMs ? Math.round((endMs - startMs) / 1000) : 1));
+    const durationSec = Math.max(1, Number.isFinite(rawDur) ? rawDur : 1);
     const cat = String(raw.category || "motion").toLowerCase();
     const thumbRaw = raw.thumbnail || (id ? `/api/v1/events/${encodeURIComponent(id)}/thumb` : "");
     return {
@@ -1525,9 +1513,10 @@
     } catch (_e) { closeEventStream(); }
   }
 
-  let booting = false;
+  let booting = false, bootRetryTimer = null;
   async function bootstrap() {
     if (booting || document.hidden) return;
+    if (bootRetryTimer) { clearTimeout(bootRetryTimer); bootRetryTimer = null; }
     booting = true; state.bootError = null;
     try {
       const boot = await api.get("/api/v1/bootstrap", { timeoutMs: 8000 });
@@ -1548,7 +1537,7 @@
       state.bootError = err.message || "Unable to connect to Sauron NVR server.";
       state.booted = true;
       render();
-      setTimeout(() => { if (state.bootError) bootstrap(); }, 5000);
+      if (!bootRetryTimer) bootRetryTimer = setTimeout(() => { bootRetryTimer = null; if (state.bootError) bootstrap(); }, 5000);
     } finally { booting = false; }
   }
 
@@ -1716,11 +1705,11 @@
     if (!e.overlayEl) return;
     if (status === "live" || status === "playback" || status === "snapshot") return e.overlayEl.classList.add("is-hidden");
     e.overlayEl.classList.remove("is-hidden");
-    const isStatic = status === "no-recording" || status === "offline";
+    const isStatic = status === "no-recording" || status === "offline" || status === "unsupported";
     if (e.overlayLensEl) { e.overlayLensEl.classList.toggle("is-static", isStatic); e.overlayLensEl.classList.toggle("is-loading", !isStatic); }
     if (e.overlayTextEl) {
-      e.overlayTextEl.classList.toggle("is-offline", status === "offline");
-      e.overlayTextEl.textContent = status === "no-recording" ? "No recording at this time" : status === "offline" ? "Camera stream offline" : label || "Connecting...";
+      e.overlayTextEl.classList.toggle("is-offline", status === "offline" || status === "unsupported");
+      e.overlayTextEl.textContent = status === "no-recording" ? "No recording at this time" : status === "unsupported" ? (label || "H.265 (HEVC) not supported in this browser") : status === "offline" ? "Camera stream offline" : label || "Connecting...";
     }
   }
   function clearUpgradeState(e) {
@@ -1760,7 +1749,7 @@
       <div class="tile-hover-actions">
         <button class="tile-act-btn" data-tile-act="solo" data-cam="${esc(c.id)}" title="Focus Camera">${ICONS.expand}</button>
         <button class="tile-act-btn" data-tile-act="export" data-cam="${esc(c.id)}" title="Export Clip">${ICONS.download}</button>
-        <a class="tile-act-btn" href="/tv/?camera=${encodeURIComponent(c.id)}" title="Open in TV View">${ICONS.tv}</a>
+        <a class="tile-act-btn" href="/tv/" title="Open in TV View">${ICONS.tv}</a>
       </div>`;
     const vids = tileEl.querySelectorAll("video.cam-stream-video");
     const entry = {
@@ -1779,7 +1768,7 @@
 
   function attachLiveToEntry(entry, c, isSingle) {
     if (!window.SauronStreamPlayer) return;
-    // Strict Tier Rule (#99): 1x1 ALWAYS Main (4K), all multi-cam grids ALWAYS strictly _sub (zero cross-tier fallback!)
+    // 1x1 always uses Main (4K); multi-cam grids use _sub when available.
     const streamSrc = !isSingle && c.subUrl ? `${c.id}_sub` : c.id;
     const includeAudio = isSingle && Boolean(c.audioEnabled);
     const wantMuted = !includeAudio || camStage.controls?.hasOutput === false || state.soloMuted || !!camStage.controls?.talking;
@@ -3426,7 +3415,28 @@
     pane.onclick = async (e) => {
       const pr = e.target.closest("[data-dir-preset]"); if (pr) { state.dirRecDraft = pr.dataset.dirPreset; state.dirError = null; return renderSettingsStreaming(pane); }
       const sg = e.target.closest("[data-seg-mins]"); if (sg) { st.segmentMinutes = Number(sg.dataset.segMins); return savePatch({ segmentMinutes: st.segmentMinutes }, `fMP4 segment duration set to ${st.segmentMinutes} min`); }
-      const cp = e.target.closest("[data-copy-url]"); if (cp) { navigator.clipboard?.writeText(cp.dataset.copyUrl).catch(() => {}); return toast("Stream URL copied", "live"); }
+      const cp = e.target.closest("[data-copy-url]");
+      if (cp) {
+        const text = cp.dataset.copyUrl || "";
+        const fallbackCopy = () => {
+          const ta = document.createElement("textarea");
+          ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+          document.body.appendChild(ta); ta.select();
+          const ok = tryDo(() => document.execCommand("copy"));
+          ta.remove();
+          return Boolean(ok);
+        };
+        if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(text).then(() => toast("Stream URL copied", "live"), () => {
+            const ok = fallbackCopy();
+            toast(ok ? "Stream URL copied" : "Clipboard blocked — copy URL manually", ok ? "live" : "warn");
+          });
+        } else {
+          const ok = fallbackCopy();
+          toast(ok ? "Stream URL copied" : "Clipboard unavailable on plain HTTP", ok ? "live" : "warn");
+        }
+        return;
+      }
       const btn = e.target.closest("button"); if (!btn?.id) return;
       if (btn.id === "st-solo-sound") {
         state.startSoloWithSound = !state.startSoloWithSound;

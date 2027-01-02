@@ -5,7 +5,7 @@
   <p><em>No cloud. No monthly fees. Cameras switch instantly.</em></p>
 
   <p>
-    <img alt="v1.18.1" src="https://img.shields.io/badge/release-v1.18.1-f59e0b" />
+    <img alt="v1.19.0" src="https://img.shields.io/badge/release-v1.19.0-f59e0b" />
     <img alt="100% Local" src="https://img.shields.io/badge/100%25-local-22c55e" />
     <img alt="Zero Subscriptions" src="https://img.shields.io/badge/subscriptions-zero-22c55e" />
     <img alt="LG TV App" src="https://img.shields.io/badge/LG%20TV-app-A50034" />
@@ -20,7 +20,7 @@
 - **Private, with no subscription.** Your footage stays in your home and never goes to anyone's cloud. There are no accounts and no monthly fees. Recording continues even if your internet goes down.
 - **Built for your TV.** A real LG TV app, designed around the Magic Remote. It runs smoothly even on LG TVs from 2017.
 - **Fast.** Switching cameras feels instant, and returning from one camera to the full wall takes milliseconds. 4K usually starts in a second or two.
-- **Runs on hardware you already own.** Sauron records 14 cameras in 4K on a basic 4-core home NAS while that NAS also runs Plex. You don't need a graphics card or a new computer.
+- **Runs on hardware you already own.** Sauron records multi-camera 4K feeds on a modest 4-core home NAS or mini-PC using zero-transcode bitstream copy (`-c copy`). You don't need a graphics card or a new computer.
 - **Works with the cameras you have.** It finds ONVIF and RTSP cameras on your home network on its own, including cameras on a separate camera network (VLAN).
 
 ---
@@ -70,7 +70,8 @@
 ### Simple setup and peace of mind
 - **Finds cameras for you.** Sauron finds cameras on your network, or you can add one by IP address or by its stream URL.
 - **No dead options.** It adapts to your hardware and never shows features your setup can't support.
-- **Motion detection uses your cameras' built-in sensors,** so your recorder stays cool and quiet.
+- **Native codec playback, zero server transcoding.** Live feeds and recordings play directly in browsers and TVs that support your camera's codec (H.264 or H.265/HEVC). If a browser lacks HEVC support, Sauron displays a clear notice instead of burning CPU on server-side video transcoding.
+- **Motion detection uses your cameras' built-in sensors,** so your recorder stays cool and quiet. Optional local AI runs via a separate `--target ai` build or external worker (`SAURON_AI_URL`) on NVIDIA CUDA, AMD Radeon ROCm, Google Coral TPU, Hailo NPU, or AVX2/NEON CPUs.
 - **Zero login friction on your home LAN.** Trusted LAN architecture means your desktop browsers and LG TVs connect instantly with zero cloud accounts.
 - **Built to run 24/7** without slowing down, on both the recorder and the TV.
 
@@ -80,7 +81,7 @@
 
 You need a computer or NAS that runs Docker (Linux, `amd64` or `arm64`).
 
-Pull the published multi-arch image from GitHub Container Registry using [`docker-compose.yml`](docker-compose.yml):
+Pull the lean published multi-arch image (`core` target: Go recorder, `go2rtc`, custom minimal FFmpeg 9.1, web & TV UI) from GitHub Container Registry using [`docker-compose.yml`](docker-compose.yml):
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/UbhiTS/sauron-nvr/main/docker-compose.yml
@@ -103,10 +104,10 @@ Then open:
 
 Click **+ Add Camera** and Sauron will look for cameras on your network.
 
-**LG TV app** — Download [`com.sauron.nvr.tv_1.18.1_all.ipk`](tv-webos/dist/com.sauron.nvr.tv_1.18.1_all.ipk) (also attached to each [GitHub Release](https://github.com/UbhiTS/sauron-nvr/releases)) and install it on an LG TV in Developer Mode (or a rooted TV). Launch it and enter your Sauron server's LAN address (`<host>:8090`).
+**LG TV app** — Download [`com.sauron.nvr.tv_1.19.0_all.ipk`](tv-webos/dist/com.sauron.nvr.tv_1.19.0_all.ipk) (also attached to each [GitHub Release](https://github.com/UbhiTS/sauron-nvr/releases)) and install it on an LG TV in Developer Mode (or a rooted TV). Launch it and enter your Sauron server's LAN address (`<host>:8090`).
 
 ```bash
-ares-install -d <tv> tv-webos/dist/com.sauron.nvr.tv_1.18.1_all.ipk
+ares-install -d <tv> tv-webos/dist/com.sauron.nvr.tv_1.19.0_all.ipk
 ares-launch  -d <tv> com.sauron.nvr.tv
 ```
 

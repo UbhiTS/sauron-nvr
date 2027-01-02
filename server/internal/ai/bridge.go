@@ -19,12 +19,43 @@ import (
 	"sauron-nvr/internal/models"
 )
 
-// WorkerHealth models GET http://127.0.0.1:8085/health.
+// WorkerHealth models GET http://127.0.0.1:8085/health from sauron_ai.py.
+// ModelsLoaded accepts either a JSON string slice (canonical sauron_ai.py output)
+// or a legacy boolean so Go↔Python health checks never fail on schema drift.
 type WorkerHealth struct {
-	OK           bool   `json:"ok"`
-	Provider     string `json:"provider"`
-	ModelsLoaded bool   `json:"modelsLoaded"`
-	Ready        bool   `json:"ready"`
+	OK           bool     `json:"ok"`
+	Provider     string   `json:"provider"`
+	Models       []string `json:"-"`
+	ModelsLoaded bool     `json:"modelsLoaded"`
+	Ready        bool     `json:"ready"`
+}
+
+func (h *WorkerHealth) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		OK           bool            `json:"ok"`
+		Provider     string          `json:"provider"`
+		ModelsLoaded json.RawMessage `json:"modelsLoaded"`
+		Ready        bool            `json:"ready"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	h.OK, h.Provider, h.Ready = raw.OK, raw.Provider, raw.Ready
+	if len(raw.ModelsLoaded) == 0 || string(raw.ModelsLoaded) == "null" {
+		return nil
+	}
+	var list []string
+	if json.Unmarshal(raw.ModelsLoaded, &list) == nil {
+		h.Models = list
+		h.ModelsLoaded = len(list) > 0
+		return nil
+	}
+	var flag bool
+	if err := json.Unmarshal(raw.ModelsLoaded, &flag); err != nil {
+		return err
+	}
+	h.ModelsLoaded = flag
+	return nil
 }
 
 // Detection models one object returned by POST /detect.
@@ -78,7 +109,13 @@ func (b *Bridge) Health(ctx context.Context) WorkerHealth {
 	if err != nil {
 		return WorkerHealth{Provider: "unreachable"}
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode >= 400 {
+		return WorkerHealth{Provider: "error"}
+	}
 	var h WorkerHealth
 	if json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&h) != nil {
 		return WorkerHealth{Provider: "invalid"}
@@ -120,7 +157,10 @@ func (b *Bridge) Detect(ctx context.Context, cameraID string, jpegBytes []byte) 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode >= 400 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("ai worker status %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))

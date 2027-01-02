@@ -22,10 +22,10 @@ func TestHAGo2RTCProxyNormalizationAndSecurity(t *testing.T) {
 	var lastMP4Query string
 	streamsState := map[string]any{
 		"cam1": map[string]any{
-			"producers": []any{map[string]any{"url": "rtsp://admin:SuperSecret@192.168.2.211:554/main"}},
+			"producers": []any{map[string]any{"url": "rtsp://admin:SuperSecret@192.168.50.11:554/main"}},
 		},
 		"cam1_sub": map[string]any{
-			"producers": []any{map[string]any{"url": "rtsp://admin:SuperSecret@192.168.2.211:554/sub"}},
+			"producers": []any{map[string]any{"url": "rtsp://admin:SuperSecret@192.168.50.11:554/sub"}},
 		},
 	}
 
@@ -85,13 +85,12 @@ func TestHAGo2RTCProxyNormalizationAndSecurity(t *testing.T) {
 		Go2RTCRTSPAddr: "127.0.0.1:8554",
 		HAEnabled:      true,
 	})
-	mgr.vaapiProbeFn = func() bool { return false }
 	if _, err := mgr.BuildYAML([]models.Camera{
 		{
 			ID:      "cam1",
-			Name:    "Upper Hallway",
-			MainURL: "rtsp://192.168.2.225:554/cam/realmonitor?channel=1&subtype=0",
-			SubURL:  "rtsp://192.168.2.225:554/cam/realmonitor?channel=1&subtype=1",
+			Name:    "Hallway Cam",
+			MainURL: "rtsp://192.168.50.25:554/cam/realmonitor?channel=1&subtype=0",
+			SubURL:  "rtsp://192.168.50.25:554/cam/realmonitor?channel=1&subtype=1",
 		},
 	}); err != nil {
 		t.Fatalf("BuildYAML failed: %v", err)
@@ -115,7 +114,7 @@ func TestHAGo2RTCProxyNormalizationAndSecurity(t *testing.T) {
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "SuperSecret") {
 		t.Fatalf("GET /api/streams leaked password: %d %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), `"upper_hallway_camera"`) || !strings.Contains(rec.Body.String(), `"upper_hallway_camera_hd"`) {
+	if !strings.Contains(rec.Body.String(), `"hallway_cam_camera"`) || !strings.Contains(rec.Body.String(), `"hallway_cam_camera_hd"`) {
 		t.Fatalf("GET /api/streams missing auto-derived HA aliases: %s", rec.Body.String())
 	}
 
@@ -145,12 +144,16 @@ func TestHAGo2RTCProxyNormalizationAndSecurity(t *testing.T) {
 		t.Fatalf("expected zero-drop dedup (putCount=1), got code=%d putCount=%d", rec.Code, putCount.Load())
 	}
 
-	// 5. Security blocks: exec:, #raw=, and overwriting/deleting Sauron-managed stream or HA alias
+	// 5. Security blocks: exec:, #raw=, #hardware, SSRF targets, and overwriting/deleting Sauron-managed stream or HA alias
 	for _, bad := range []string{
 		"name=generic_bad&src=" + url.QueryEscape("exec:sh -c id"),
 		"name=generic_bad&src=" + url.QueryEscape("ffmpeg:generic_bad#raw=-f null"),
-		"name=cam1&src=" + url.QueryEscape("rtsp://192.168.2.211:554/main"),
-		"name=upper_hallway_camera&src=" + url.QueryEscape("rtsp://192.168.2.211:554/sub"),
+		"name=generic_bad&src=" + url.QueryEscape("ffmpeg:generic_bad#video=h264#hardware"),
+		"name=generic_bad&src=" + url.QueryEscape("http://127.0.0.1:1984/api/config"),
+		"name=generic_bad&src=" + url.QueryEscape("http://169.254.169.254/latest/meta-data/"),
+		"name=generic_bad&src=" + url.QueryEscape("http://2130706433:1984/api/config"),
+		"name=cam1&src=" + url.QueryEscape("rtsp://192.168.50.11:554/main"),
+		"name=hallway_cam_camera&src=" + url.QueryEscape("rtsp://192.168.50.11:554/sub"),
 	} {
 		rec = httptest.NewRecorder()
 		mgr.HandleHAStreams(rec, httptest.NewRequest(http.MethodPut, "/api/streams?"+bad, nil))
@@ -158,7 +161,7 @@ func TestHAGo2RTCProxyNormalizationAndSecurity(t *testing.T) {
 			t.Fatalf("expected bad PUT %q rejected, got %d %s", bad, rec.Code, rec.Body.String())
 		}
 	}
-	for _, protected := range []string{"cam1", "upper_hallway_camera", "upper_hallway_camera_hd"} {
+	for _, protected := range []string{"cam1", "hallway_cam_camera", "hallway_cam_camera_hd"} {
 		rec = httptest.NewRecorder()
 		mgr.HandleHAStreams(rec, httptest.NewRequest(http.MethodDelete, "/api/streams?src="+protected, nil))
 		if rec.Code != http.StatusForbidden {
@@ -168,18 +171,18 @@ func TestHAGo2RTCProxyNormalizationAndSecurity(t *testing.T) {
 
 	// 6. GET /api/stream.mp4 resolves HA SD/HD aliases and preserves repeated video= codec params
 	rec = httptest.NewRecorder()
-	mgr.HandleHAMP4(rec, httptest.NewRequest(http.MethodGet, "/api/stream.mp4?src=upper_hallway_camera&video=h264", nil))
+	mgr.HandleHAMP4(rec, httptest.NewRequest(http.MethodGet, "/api/stream.mp4?src=hallway_cam_camera&video=h264", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(lastMP4Query, "src=cam1_sub") || !strings.Contains(lastMP4Query, "video=h264") {
 		t.Fatalf("SD /api/stream.mp4 failed: code=%d query=%q body=%s", rec.Code, lastMP4Query, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
-	mgr.HandleHAMP4(rec, httptest.NewRequest(http.MethodGet, "/api/stream.mp4?src=upper_hallway_camera_hd&video=h264&video=h265", nil))
+	mgr.HandleHAMP4(rec, httptest.NewRequest(http.MethodGet, "/api/stream.mp4?src=hallway_cam_camera_hd&video=h264&video=h265", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(lastMP4Query, "src=cam1") || !strings.Contains(lastMP4Query, "video=h264&video=h265") {
 		t.Fatalf("HD /api/stream.mp4 failed: code=%d query=%q body=%s", rec.Code, lastMP4Query, rec.Body.String())
 	}
 	for _, badMP4 := range []string{
-		"/api/stream.mp4?src=upper_hallway_camera&video=h264%3Brm",
-		"/api/stream.mp4?src=upper_hallway_camera&video=../etc",
+		"/api/stream.mp4?src=hallway_cam_camera&video=h264%3Brm",
+		"/api/stream.mp4?src=hallway_cam_camera&video=../etc",
 	} {
 		rec = httptest.NewRecorder()
 		mgr.HandleHAMP4(rec, httptest.NewRequest(http.MethodGet, badMP4, nil))
@@ -195,7 +198,7 @@ func TestHAGo2RTCProxyNormalizationAndSecurity(t *testing.T) {
 		t.Fatalf("POST /api/webrtc failed: %d %s", rec.Code, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
-	mgr.HandleHAWebRTC(rec, httptest.NewRequest(http.MethodPost, "/api/webrtc?src=upper_hallway_camera_hd", strings.NewReader("offer")))
+	mgr.HandleHAWebRTC(rec, httptest.NewRequest(http.MethodPost, "/api/webrtc?src=hallway_cam_camera_hd", strings.NewReader("offer")))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "a=ok:cam1:offer") {
 		t.Fatalf("POST /api/webrtc alias failed: %d %s", rec.Code, rec.Body.String())
 	}

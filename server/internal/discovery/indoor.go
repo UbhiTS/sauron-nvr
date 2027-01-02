@@ -73,7 +73,10 @@ func (d *indoorRPC) call(ctx context.Context, method string, params any) (rpcRes
 	if err != nil {
 		return reply, errIndoor
 	}
-	defer res.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+		_ = res.Body.Close()
+	}()
 	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 32768)).Decode(&reply) != nil {
 		return reply, errIndoor
 	}

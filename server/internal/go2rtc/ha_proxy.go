@@ -14,17 +14,24 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"sauron-nvr/internal/camnet"
 )
 
 var (
 	reSafeHAStreamName = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
-	reSafeFFmpegOpt    = regexp.MustCompile(`^(audio|video)=[a-zA-Z0-9._+/:-]{1,64}$|^hardware(=[a-zA-Z0-9_-]{1,24})?$|^width=\d{2,4}$|^height=\d{2,4}$|^rotate=(90|180|270)$|^input=(rtsp|nut|mjpeg|http|https)$`)
+	reSafeFFmpegOpt    = regexp.MustCompile(`^(audio|video)=[a-zA-Z0-9._+/:-]{1,64}$|^width=\d{2,4}$|^height=\d{2,4}$|^rotate=(90|180|270)$|^input=(rtsp|nut|mjpeg|http|https)$`)
 	reSafeCodecToken   = regexp.MustCompile(`^[a-zA-Z0-9._+-]{1,32}$`)
 	reNonSlugChars     = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
-// deriveHACameraSlugs converts a Sauron camera display name (e.g. "Front Left", "Upper Hallway")
-// into standard Home Assistant / go2rtc camera slugs ("front_left_camera", "front_left_camera_hd").
+const (
+	maxHANormStreams = 256
+	maxHASrcsPerName = 16
+)
+
+// deriveHACameraSlugs converts a Sauron camera display name (e.g. "Front Porch", "Driveway")
+// into standard Home Assistant / go2rtc camera slugs ("front_porch_camera", "front_porch_camera_hd").
 func deriveHACameraSlugs(name string) (sdSlug, hdSlug string) {
 	s := strings.Trim(reNonSlugChars.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "_"), "_")
 	if s == "" {
@@ -70,6 +77,9 @@ func (m *Manager) normalizeHAStreamSrc(raw string) (string, bool) {
 		if lb, ok := m.rewriteLocalRTSP(s); ok {
 			return lb, true
 		}
+		if camnet.ValidateStreamURL(s, false) != nil {
+			return "", false
+		}
 		return s, true
 	}
 	if !strings.HasPrefix(low, "ffmpeg:") {
@@ -110,6 +120,8 @@ func (m *Manager) normalizeHAStreamSrc(raw string) (string, bool) {
 				return lb, true
 			}
 			base = lb
+		} else if camnet.ValidateStreamURL(base, false) != nil {
+			return "", false
 		}
 	}
 	if len(kept) == 0 {
@@ -257,10 +269,16 @@ func (m *Manager) HandleHAStreams(w http.ResponseWriter, r *http.Request) {
 			if m.haNormSrcs == nil {
 				m.haNormSrcs = map[string][]string{}
 			}
-			if r.Method == http.MethodPut {
-				m.haNormSrcs[name] = normSrcs
-			} else {
-				m.haNormSrcs[name] = append(m.haNormSrcs[name], normSrcs...)
+			if _, exists := m.haNormSrcs[name]; exists || len(m.haNormSrcs) < maxHANormStreams {
+				if r.Method == http.MethodPut {
+					m.haNormSrcs[name] = normSrcs
+				} else {
+					combined := append(m.haNormSrcs[name], normSrcs...)
+					if len(combined) > maxHASrcsPerName {
+						combined = combined[len(combined)-maxHASrcsPerName:]
+					}
+					m.haNormSrcs[name] = combined
+				}
 			}
 			m.mu.Unlock()
 		}

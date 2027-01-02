@@ -18,16 +18,23 @@ SEMVER = r"\d+\.\d+\.\d+"
 TARGETS = [
     ("server/internal/api/server.go", r'const ServerVersion = "v(%s)"', 1),
     ("web/app.js", r'const APP_VERSION = "v(%s)"', 1),
-    ("web/index.html", r'(?:\?v=|Sauron NVR v|>v)(%s)', 6),
+    ("web/index.html", r'(?:\?v=|Sauron NVR v|>v)(%s)', 7),
     ("tv-webos/appinfo.json", r'"version"\s*:\s*"(%s)"', 1),
+    ("tv-webos/index.html", r'\?v=(%s)', 4),
     ("tv-webos/tv-app.js", r'var TV_APP_VERSION = "v(%s)"', 1),
     ("ios/Version.xcconfig", r'(?m)^MARKETING_VERSION\s*=\s*(%s)\s*$', 1),
 ]
+README_PATTERNS = [
+    (r'alt="v(%s)"', 1),
+    (r'badge/release-v(%s)-', 1),
+    (r'com\.sauron\.nvr\.tv_(%s)_all\.ipk', 3),
+]
 
 
-def versions(target=None):
-    """Treat the host's ServerVersion as authoritative when checking."""
+def prepare_version_edits(target=None):
+    """Validate all version targets before mutating any files on disk."""
     edits = {}
+    current = None
     for filename, pattern, expected in TARGETS:
         path = ROOT / filename
         data = path.read_bytes().decode()
@@ -43,14 +50,30 @@ def versions(target=None):
             for m in reversed(matches):
                 data = data[:m.start(1)] + target + data[m.end(1):]
             edits[path] = data
-    if target:
-        readme = ROOT / "README.md"
-        if readme.exists():
-            edits[readme] = readme.read_bytes().decode().replace("v" + current, "v" + target).replace(
-                APP + "_" + current + "_", APP + "_" + target + "_")
-        for path, data in edits.items():
-            path.write_bytes(data.encode())
-    return target or current
+
+    readme = ROOT / "README.md"
+    if readme.exists():
+        rdata = readme.read_bytes().decode()
+        for pattern, expected in README_PATTERNS:
+            matches = list(re.finditer(pattern % SEMVER, rdata))
+            if len(matches) != expected:
+                raise SystemExit(
+                    f"Review version fields in README.md ({pattern}). Expected {expected}, found {len(matches)}."
+                )
+            if target is None and any(m[1] != current for m in matches):
+                raise SystemExit(f"README.md must match host v{current}")
+        if target is not None:
+            rdata = rdata.replace("v" + current, "v" + target).replace(
+                APP + "_" + current + "_", APP + "_" + target + "_"
+            )
+            edits[readme] = rdata
+
+    return target or current, edits
+
+
+def apply_edits(edits):
+    for path, data in edits.items():
+        path.write_bytes(data.encode())
 
 
 def splash_name(version, png):
@@ -95,48 +118,76 @@ def payload(ipk):
     raise SystemExit(f"Invalid LG package {ipk.name}")
 
 
-def verify_package(ipk):
+def verify_package(ipk, check_dist_dir=True):
     if not ipk.is_file():
         raise SystemExit(f"Missing {ipk.name}. Rebuild with --set and the desired release number.")
+    if check_dist_dir:
+        dist_ipks = sorted((TV / "dist").glob(f"{APP}_*_all.ipk"))
+        if [p.name for p in dist_ipks] != [ipk.name]:
+            raise SystemExit(
+                f"Expected only {ipk.name} in tv-webos/dist, found {[p.name for p in dist_ipks]}."
+            )
     # Compare the packaged files without extracting untrusted paths.
+    expected_members = set()
     with tarfile.open(fileobj=payload(ipk), mode="r:gz") as tar:
         for path in TV.rglob("*"):
             rel = path.relative_to(TV)
             if not path.is_file() or rel.parts[0] == "dist" or path.name.startswith("."):
                 continue
-            packaged = tar.extractfile(f"usr/palm/applications/{APP}/{rel.as_posix()}").read()
+            member_name = f"usr/palm/applications/{APP}/{rel.as_posix()}"
+            expected_members.add(member_name)
+            try:
+                extracted = tar.extractfile(member_name)
+            except KeyError:
+                extracted = None
+            if extracted is None:
+                raise SystemExit(f"Stale LG package. Rebuild {ipk.name} to include {rel}.")
+            packaged = extracted.read()
             source = path.read_bytes()
             if path.suffix in {".js", ".json", ".html", ".css"}:
                 source = source.replace(b"\r\n", b"\n")
                 packaged = packaged.replace(b"\r\n", b"\n")
             if source != packaged:
                 raise SystemExit(f"Stale LG package. Rebuild {ipk.name} to include {rel}.")
+        prefix = f"usr/palm/applications/{APP}/"
+        for m in tar.getmembers():
+            if m.isfile() and m.name.startswith(prefix) and m.name not in expected_members:
+                raise SystemExit(f"Unexpected extra file {m.name} in {ipk.name}. Rebuild with --set.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--set", metavar="X.Y.Z", help="update all versions and rebuild the LG IPK")
     target = parser.parse_args().set
+    cli = None
     if target is not None:
         if not re.fullmatch(SEMVER, target):
             parser.error("expected X.Y.Z")
         cli = shutil.which("ares-package.cmd") or shutil.which("ares-package")
         if not cli:
             parser.error("install the webOS CLI to build the LG package")
-        render_splash(target)
-    version = versions(target)
+
+    # Validate all targets first so failures never leave half-updated splash/manifest files.
+    version, edits = prepare_version_edits(target)
+    if target is not None:
+        apply_edits(edits)
+        render_splash(version)
+
     verify_splash(version)
     ipk = TV / "dist" / f"{APP}_{version}_all.ipk"
-    if target:
+    if target is not None:
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp) / "app"
             shutil.copytree(TV, stage, ignore=shutil.ignore_patterns("dist"))
             subprocess.run([cli, "--no-minify", "-o", tmp, str(stage)], check=True)
             built = Path(tmp) / ipk.name
-            verify_package(built)
+            verify_package(built, check_dist_dir=False)
             ipk.parent.mkdir(exist_ok=True)
+            for stale in ipk.parent.glob(f"{APP}_*_all.ipk"):
+                if stale.name != ipk.name:
+                    stale.unlink()
             shutil.copyfile(built, ipk)
-    verify_package(ipk)
+    verify_package(ipk, check_dist_dir=True)
     print(f"Sauron v{version} verified across host, web client, LG app including IPK, and iPhone project.")
 
 

@@ -1,5 +1,5 @@
 # Sauron NVR - Production Docker Compose Stack
-# Pulls the multi-arch (linux/amd64, linux/arm64) image from GitHub Container Registry.
+# Pulls the lean multi-arch (linux/amd64, linux/arm64) image from GitHub Container Registry.
 # Portable across Linux servers, homelabs, and NAS hosts via SAURON_ROOT / SAURON_PORT overrides.
 
 services:
@@ -10,6 +10,8 @@ services:
     # build:
     #   context: .
     #   dockerfile: Dockerfile
+    #   # Use target: ai to bundle the optional Python local AI worker inside this container.
+    #   target: core
     container_name: sauron-nvr
     restart: unless-stopped
     stop_grace_period: 15s
@@ -22,13 +24,20 @@ services:
     shm_size: "256m"
     mem_limit: "1280m"
     memswap_limit: "1280m"
-    # Pass through host hardware media/AI devices present on the host.
-    devices:
-      - /dev/dri:/dev/dri
-      # Uncomment on hosts equipped with Google Coral / Hailo accelerators:
-      # - /dev/apex_0:/dev/apex_0
-      # - /dev/apex_1:/dev/apex_1
-      # - /dev/hailo0:/dev/hailo0
+    # Uncomment on hosts equipped with optional local AI accelerators (with --target ai
+    # or an external AI worker pointed to via SAURON_AI_URL):
+    # devices:
+    #   - /dev/kfd:/dev/kfd             # AMD Radeon ROCm compute
+    #   - /dev/apex_0:/dev/apex_0       # Google Coral Edge TPU-0
+    #   - /dev/apex_1:/dev/apex_1       # Google Coral Edge TPU-1
+    #   - /dev/hailo0:/dev/hailo0       # Hailo-8 / Hailo-10H NPU
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia          # NVIDIA CUDA GPU
+    #           count: 1
+    #           capabilities: [gpu]
     volumes:
       - ${SAURON_ROOT:-./sauron-nvr}/config:/config
       - ${SAURON_ROOT:-./sauron-nvr}/data:/data
@@ -39,22 +48,23 @@ services:
       - ${SAURON_ROOT:-./sauron-nvr}/logs:/logs
     environment:
       - SAURON_PORT=${SAURON_PORT:-8090}
-      - SAURON_TZ=${TZ:-America/Los_Angeles}
       - TZ=${TZ:-America/Los_Angeles}
       - SAURON_CONFIG_DIR=/config
       - SAURON_DATA_DIR=/data
       - SAURON_DB_PATH=/data/db/sauron.db
       - SAURON_RECORDING_DIR=/data/recordings
       - SAURON_EXPORT_DIR=/data/saved
-      - SAURON_SPRITES_DIR=/data/sprites
       - SAURON_THUMBS_DIR=/data/sprites/thumbs
       - SAURON_MODELS_DIR=/data/models
       - SAURON_SEGMENT_MINUTES=5
       - SAURON_HA_ENABLED=${SAURON_HA_ENABLED:-true}
       - SAURON_GO2RTC_API_LISTEN=${SAURON_GO2RTC_API_LISTEN:-127.0.0.1:1984}
+      # Set to 127.0.0.1:8554 to keep RTSP restreams loopback-only if Home Assistant does not need LAN RTSP.
       - SAURON_GO2RTC_RTSP_LISTEN=${SAURON_GO2RTC_RTSP_LISTEN:-:8554}
       - SAURON_GO2RTC_ALLOW_EXEC=${SAURON_GO2RTC_ALLOW_EXEC:-true}
-      - GOMEMLIMIT=140MiB
+      # Optional: connect to a separate GPU/AI worker container over LAN or localhost.
+      # - SAURON_AI_URL=http://127.0.0.1:8085
+      - GOMEMLIMIT=${GOMEMLIMIT:-140MiB}
     logging:
       driver: "json-file"
       options:

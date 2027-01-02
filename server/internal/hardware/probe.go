@@ -112,15 +112,16 @@ func ProbeWithEnv(env Env) *models.HardwareProfile {
 		osParts = append(osParts, nv.Name)
 	}
 
-	dri := probeDRI(env)
-	hasIntelIGPU, hasAMDGPU := dri.Found && dri.Vendor == "Intel", dri.Found && dri.Vendor == "AMD"
-	if dri.Found {
-		dev, encLbl := buildDRIDevice(dri, hasAVX2)
-		if hwEnc == nil {
-			hwEnc = &models.HWEncoder{ID: "vaapi", Label: encLbl, Device: dri.RenderNode}
-		}
-		devices = append(devices, dev)
-		osParts = append(osParts, fmt.Sprintf("%s (%s VAAPI)", dri.RenderNode, dri.Vendor))
+	hasROCm := env.Stat("/dev/kfd")
+	if hasROCm {
+		devices = append(devices, models.DetectedDevice{
+			ID: "amd-gpu", Kind: "gpu", Name: "AMD Radeon GPU (ROCm)", ShortName: "AMD Radeon", Vendor: "AMD",
+			Runtime: "ROCm / ONNX ROCm EP", Spec: "/dev/kfd • Hardware Compute GPU",
+			DevicePath: "/dev/kfd", PowerW: 45, MemoryLabel: "Dedicated / Unified VRAM",
+			Capabilities: allAICaps, LoadedModels: []string{"ROCm Local AI Accelerator"},
+			Note: "AMD ROCm GPU detected for local AI inference.",
+		})
+		osParts = append(osParts, "AMD ROCm")
 	}
 
 	isApple := goos == "darwin" && goarch == "arm64"
@@ -132,12 +133,12 @@ func ProbeWithEnv(env Env) *models.HardwareProfile {
 			ID: "apple-ane", Kind: "ane", Name: "Apple Neural Engine + Metal GPU", ShortName: "Apple ANE / Metal",
 			Vendor: "Apple", Runtime: "CoreML / VideoToolbox", Spec: "Unified Memory • Hardware Media Engine",
 			PowerW: 12, MemoryLabel: formatMemLabel(memTotalMB, memAvailMB), Capabilities: allAICaps,
-			LoadedModels: []string{"YOLO26n CoreML", "VideoToolbox HW Decode"}, Note: "Apple Silicon unified memory + hardware VideoToolbox detected.",
+			LoadedModels: []string{"CoreML / Metal Local AI"}, Note: "Apple Silicon unified memory detected.",
 		})
 	}
 
 	cpuAI := (goarch == "amd64" && (hasAVX2 || hasAVX512 || hasVNNI)) || (goarch == "arm64" && (hasNEON || isApple))
-	canAI := hasCoral || nv.Found || hasHailo || isApple || (hasIntelIGPU && hasAVX2) || cpuAI
+	canAI := hasCoral || nv.Found || hasROCm || hasHailo || isApple || cpuAI
 	if cpuModel == "" {
 		cpuModel = fmt.Sprintf("Host %d-Core %s CPU", cores, goarch)
 	}
@@ -148,7 +149,7 @@ func ProbeWithEnv(env Env) *models.HardwareProfile {
 	}
 	devices = append(devices, buildCPUDevice(cpuModel, goarch, cores, simd, memTotalMB, memAvailMB, canAI))
 
-	modes, defMode, pID, pName, pShort, summary := buildModes(canAI, hasCoral, nv.Found, hasHailo, hasIntelIGPU && hasAVX2, hasAMDGPU, isApple, cores, simd, hwEnc)
+	modes, defMode, pID, pName, pShort, summary := buildModes(canAI, hasCoral, nv.Found, hasROCm, hasHailo, isApple, cores, simd)
 	return &models.HardwareProfile{
 		ID: pID, Name: pName, ShortName: pShort, HostSummary: summary, OSProbe: strings.Join(osParts, " • "),
 		Arch: goarch, CPUModel: cpuModel, CPUCores: cores, CPUFlags: cpuFlags, MemoryTotalMB: memTotalMB, MemoryAvailMB: memAvailMB,
@@ -156,30 +157,6 @@ func ProbeWithEnv(env Env) *models.HardwareProfile {
 		DefaultModeID: defMode, ActiveModeID: defMode, HWEncoder: hwEnc, CanRunLocalAI: canAI,
 		DetectedDevices: devices, AvailableModes: modes,
 	}
-}
-
-func buildDRIDevice(dri driProbe, hasAVX2 bool) (models.DetectedDevice, string) {
-	dev := models.DetectedDevice{
-		ID: "vaapi-gpu", Kind: "igpu", Name: fmt.Sprintf("DRM Render Device (%s)", dri.Vendor), ShortName: "DRM VAAPI",
-		Vendor: dri.Vendor, Runtime: "VAAPI", Spec: dri.RenderNode + " • Hardware H.264/HEVC Media Engine",
-		DevicePath: dri.RenderNode, MemoryLabel: "Shared Memory", Capabilities: []string{"videoDecode"},
-		LoadedModels: []string{"VAAPI Hardware Media Engine"}, Note: "Hardware render node detected.",
-	}
-	encLbl := "Linux VAAPI (" + dri.Vendor + ")"
-	switch dri.Vendor {
-	case "Intel":
-		dev.ID, dev.Name, dev.ShortName, dev.PowerW, dev.MemoryLabel = "intel-igpu", "Intel Integrated Graphics (QuickSync / VAAPI)", "Intel iGPU", 8, "Shared System Memory"
-		dev.Runtime, dev.LoadedModels, dev.Note, encLbl = "VAAPI / QuickSync", []string{"VAAPI / QuickSync Hardware Decode & Encode"}, "Hardware VAAPI / QuickSync media engine detected.", "Intel QuickSync / VAAPI"
-		if hasAVX2 {
-			dev.Capabilities, dev.Runtime = allAICaps, "VAAPI / QuickSync + OpenVINO GPU EP"
-			dev.LoadedModels = []string{"OpenVINO GPU EP (YOLO26n-INT8)", "VAAPI / QuickSync Decode"}
-			dev.Note = "Hardware QuickSync decode + OpenVINO iGPU local AI acceleration."
-		}
-	case "AMD":
-		dev.ID, dev.Name, dev.ShortName, dev.PowerW, dev.MemoryLabel = "amd-gpu", "AMD Radeon Graphics (VAAPI)", "AMD GPU", 10, "Shared / Dedicated VRAM"
-		dev.Runtime, dev.LoadedModels, dev.Note, encLbl = "Mesa VAAPI", []string{"VAAPI Hardware Video Engine"}, "Hardware VAAPI video decode/encode available.", "AMD VAAPI"
-	}
-	return dev, encLbl
 }
 
 func buildCPUDevice(cpuModel, goarch string, cores int, simd string, memTotalMB, memAvailMB int64, canAI bool) models.DetectedDevice {
@@ -209,16 +186,9 @@ func makeMode(id, name, short, badge string, w float64, summary, dec, det, face,
 	}
 }
 
-func buildModes(canAI, hasCoral, hasNV, hasHailo, hasIntelAI, hasAMD, isApple bool, cores int, simd string, hwEnc *models.HWEncoder) (modes []models.ComputeMode, def, pID, pName, short, summary string) {
+func buildModes(canAI, hasCoral, hasNV, hasROCm, hasHailo, isApple bool, cores int, simd string) (modes []models.ComputeMode, def, pID, pName, short, summary string) {
 	if !canAI {
-		dec := "low-power-cpu"
-		if hwEnc != nil && hwEnc.ID == "vaapi" {
-			dec = "intel-igpu"
-			if hasAMD {
-				dec = "amd-gpu"
-			}
-		}
-		return []models.ComputeMode{makeMode("recorder-only", "Zero-Transcode Recorder Only", "Recorder Only", "Camera-Native Only", 6.5, "Zero local AI. Records streams losslessly (-c copy) with camera-native ONVIF motion.", dec, "none", "none", "none")},
+		return []models.ComputeMode{makeMode("recorder-only", "Zero-Transcode Recorder Only", "Recorder Only", "Camera-Native Only", 6.5, "Zero local AI. Records streams losslessly (-c copy) with camera-native ONVIF motion.", "low-power-cpu", "none", "none", "none")},
 			"recorder-only", "low-power-nas", "Low-Power NAS (No Local AI)", "Low-Power NAS (Camera Native)",
 			fmt.Sprintf("Low-Power Host (%d-Core, %s) • Zero-Transcode Recorder & Camera-Native ONVIF", cores, simd)
 	}
@@ -227,30 +197,26 @@ func buildModes(canAI, hasCoral, hasNV, hasHailo, hasIntelAI, hasAMD, isApple bo
 		pID, pName, short, def, sum string
 		modes                       []models.ComputeMode
 	}
-	coralDec := "cpu"
-	if hasIntelAI {
-		coralDec = "intel-igpu"
-	}
 	for _, ps := range []profileSpec{
 		{hasCoral && hasNV, "gpu-tpu-host", "NVIDIA GPU + Coral Edge TPU", "GPU + Edge TPU", "hybrid", "Accelerator Host • NVIDIA CUDA GPU + Google Coral Edge TPU Detected", []models.ComputeMode{
-			makeMode("hybrid", "Hybrid (Coral Edge TPU + NVIDIA GPU)", "Hybrid (TPU + GPU)", "Recommended", 36.5, "Coral Edge TPU runs 24/7 detection while NVIDIA GPU handles NVDEC and face/VLM.", "nvidia-gpu", "edge-tpu", "nvidia-gpu", "nvidia-gpu"),
-			makeMode("gpu-full", "NVIDIA GPU Full Local AI", "NVIDIA GPU Full", "Max Accuracy", 110, "All vision, decode, and recognition stages run on NVIDIA GPU.", "nvidia-gpu", "nvidia-gpu", "nvidia-gpu", "nvidia-gpu"),
+			makeMode("hybrid", "Hybrid (Coral Edge TPU + NVIDIA GPU)", "Hybrid (TPU + GPU)", "Recommended", 36.5, "Coral Edge TPU runs 24/7 detection while NVIDIA GPU handles face/VLM.", "nvidia-gpu", "edge-tpu", "nvidia-gpu", "nvidia-gpu"),
+			makeMode("gpu-full", "NVIDIA GPU Full Local AI", "NVIDIA GPU Full", "Max Accuracy", 110, "All vision and recognition stages run on NVIDIA GPU.", "nvidia-gpu", "nvidia-gpu", "nvidia-gpu", "nvidia-gpu"),
 			makeMode("tpu-low-power", "Coral Edge TPU Low-Power", "Edge TPU Only", "Low Wattage", 12, "Keeps discrete GPU parked; Coral Edge TPU handles detection & face embeddings.", "cpu", "edge-tpu", "edge-tpu", "cpu"),
 		}},
-		{hasNV, "nvidia-host", "NVIDIA GPU Host", "NVIDIA GPU", "gpu-full", "NVIDIA CUDA / NVENC Accelerator Detected", []models.ComputeMode{
-			makeMode("gpu-full", "NVIDIA GPU Local AI (NVDEC + CUDA)", "NVIDIA GPU", "Recommended", 85, "NVIDIA GPU handles hardware NVDEC decode, object detection, and face embeddings.", "nvidia-gpu", "nvidia-gpu", "nvidia-gpu", "nvidia-gpu"),
+		{hasNV, "nvidia-host", "NVIDIA GPU Host", "NVIDIA GPU", "gpu-full", "NVIDIA CUDA Accelerator Detected", []models.ComputeMode{
+			makeMode("gpu-full", "NVIDIA GPU Local AI (CUDA)", "NVIDIA GPU", "Recommended", 85, "NVIDIA GPU handles object detection and face embeddings.", "nvidia-gpu", "nvidia-gpu", "nvidia-gpu", "nvidia-gpu"),
+		}},
+		{hasROCm, "amd-rocm-host", "AMD Radeon GPU Host", "AMD Radeon", "rocm-full", "AMD Radeon ROCm Accelerator Detected", []models.ComputeMode{
+			makeMode("rocm-full", "AMD Radeon Local AI (ROCm)", "AMD Radeon", "Recommended", 65, "AMD Radeon GPU handles local object detection and face embeddings via ROCm.", "amd-gpu", "amd-gpu", "amd-gpu", "amd-gpu"),
 		}},
 		{hasCoral, "coral-host", "Google Coral Edge TPU Host", "Coral Edge TPU", "tpu-auto", "Google Coral Edge TPU Detected • Ultra-Low-Power Local AI", []models.ComputeMode{
-			makeMode("tpu-auto", "Coral Edge TPU Local AI", "Coral Edge TPU", "Recommended", 11.5, "Google Coral Edge TPU handles continuous INT8 detection at ~3 W.", coralDec, "edge-tpu", "edge-tpu", "cpu"),
+			makeMode("tpu-auto", "Coral Edge TPU Local AI", "Coral Edge TPU", "Recommended", 11.5, "Google Coral Edge TPU handles continuous INT8 detection at ~3 W.", "cpu", "edge-tpu", "edge-tpu", "cpu"),
 		}},
 		{hasHailo, "hailo-host", "Hailo NPU Host", "Hailo NPU", "hailo-auto", "Hailo NPU Accelerator Detected", []models.ComputeMode{
 			makeMode("hailo-auto", "Hailo NPU Local AI", "Hailo NPU", "Recommended", 14, "Hailo PCIe NPU runs continuous low-power object & face detection.", "cpu", "hailo-npu", "hailo-npu", "cpu"),
 		}},
-		{isApple, "apple-silicon", "Apple Silicon", "Apple Silicon", "apple-auto", "Apple Silicon Unified Memory + VideoToolbox + ANE Detected", []models.ComputeMode{
-			makeMode("apple-auto", "Apple Silicon (Neural Engine + VideoToolbox)", "Apple Silicon", "Recommended", 16, "VideoToolbox decodes streams while CoreML / ANE runs local AI.", "apple-ane", "apple-ane", "apple-ane", "apple-ane"),
-		}},
-		{hasIntelAI, "igpu-host", "Intel iGPU + CPU", "Intel iGPU + CPU", "igpu-auto", "Intel QuickSync VAAPI + OpenVINO iGPU Detected", []models.ComputeMode{
-			makeMode("igpu-auto", "Auto (Intel QuickSync / OpenVINO + CPU)", "Intel iGPU + CPU", "Recommended", 18, "Intel QuickSync decodes sub-streams while OpenVINO GPU EP runs local detection.", "intel-igpu", "intel-igpu", "intel-igpu", "intel-igpu"),
+		{isApple, "apple-silicon", "Apple Silicon", "Apple Silicon", "apple-auto", "Apple Silicon Unified Memory + ANE Detected", []models.ComputeMode{
+			makeMode("apple-auto", "Apple Silicon (Neural Engine + Metal)", "Apple Silicon", "Recommended", 16, "CoreML / ANE runs local AI on unified memory.", "apple-ane", "apple-ane", "apple-ane", "apple-ane"),
 		}},
 	} {
 		if ps.match {
@@ -397,34 +363,6 @@ func probeNVIDIA(env Env) nvidiaProbe {
 		return nvidiaProbe{Found: true, Name: "NVIDIA GPU (/dev/nvidia0)"}
 	}
 	return nvidiaProbe{}
-}
-
-type driProbe struct {
-	Found              bool
-	RenderNode, Vendor string
-}
-
-func probeDRI(env Env) driProbe {
-	nodes, err := env.Glob("/dev/dri/renderD*")
-	if err != nil || len(nodes) == 0 {
-		return driProbe{}
-	}
-	vendor := "Unknown"
-	vb, err := env.ReadFile("/sys/class/drm/" + filepath.Base(nodes[0]) + "/device/vendor")
-	if err != nil {
-		vb, err = env.ReadFile("/sys/class/drm/card0/device/vendor")
-	}
-	if err == nil {
-		switch strings.ToLower(strings.TrimSpace(string(vb))) {
-		case "0x8086":
-			vendor = "Intel"
-		case "0x1002", "0x1022":
-			vendor = "AMD"
-		case "0x10de":
-			return driProbe{}
-		}
-	}
-	return driProbe{Found: true, RenderNode: nodes[0], Vendor: vendor}
 }
 
 func formatSIMD(avx512, vnni, avx2, neon bool) string {

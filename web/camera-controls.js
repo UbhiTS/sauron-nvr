@@ -129,7 +129,7 @@
       m.node?.disconnect();
       m.node?.port.close();
       m.context?.close().catch(() => {});
-      m.socket?.close();
+      if (m.socket) { m.socket.onmessage = m.socket.onerror = m.socket.onclose = null; m.socket.close(); }
       onAudioChange?.();
       paint();
       if (reason) toast(reason, "warn");

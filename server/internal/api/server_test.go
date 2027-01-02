@@ -199,7 +199,7 @@ func TestEndToEndAPIAndByteRangePlayback(t *testing.T) {
 		DefaultModeID:   "recorder-only",
 		ActiveModeID:    "recorder-only",
 		AvailableModes:  []models.ComputeMode{{ID: "recorder-only", Name: "Recorder Only"}},
-		DetectedDevices: []models.DetectedDevice{{ID: "low-power-cpu", Kind: "cpu", Name: "Celeron N3160"}},
+		DetectedDevices: []models.DetectedDevice{{ID: "low-power-cpu", Kind: "cpu", Name: "Quad-Core NAS CPU"}},
 	}
 
 	srv, h, dir := setupTestServer(t, hw)
@@ -293,12 +293,16 @@ func TestEndToEndAPIAndByteRangePlayback(t *testing.T) {
 		t.Fatalf("missing Content-Disposition attachment header: %q", wDl.Header().Get("Content-Disposition"))
 	}
 
-	// 6. Validate storage directory
-	valBody, _ := json.Marshal(map[string]string{"path": filepath.Join(dir, "validated-rec")})
+	// 6. Validate storage directory (must verify writable ancestor WITHOUT creating non-existent path)
+	valDir := filepath.Join(dir, "validated-rec")
+	valBody, _ := json.Marshal(map[string]string{"path": valDir})
 	wVal := httptest.NewRecorder()
 	h.ServeHTTP(wVal, httptest.NewRequest(http.MethodPost, "/api/v1/storage/validate", bytes.NewReader(valBody)))
 	if wVal.Code != http.StatusOK || !strings.Contains(wVal.Body.String(), `"writable":true`) {
 		t.Fatalf("storage validate failed: %d %s", wVal.Code, wVal.Body.String())
+	}
+	if _, err := os.Stat(valDir); !os.IsNotExist(err) {
+		t.Fatalf("storage validate should NOT create non-existent directory on disk")
 	}
 
 	// 7. Custom CIDR discovery validation + response shape
@@ -362,14 +366,14 @@ func TestEndToEndAPIAndByteRangePlayback(t *testing.T) {
 	var jBuf bytes.Buffer
 	_ = jpeg.Encode(&jBuf, bigImg, &jpeg.Options{Quality: 85})
 
-	// 10. HEAD /api/v1/recordings/play + ?format=h264 transcoded header verification
+	// 10. HEAD /api/v1/recordings/play + ?format=h264 returns 415 Unsupported Media Type on HEVC (no server-side transcoding!)
 	wHead := httptest.NewRecorder()
 	h.ServeHTTP(wHead, httptest.NewRequest(http.MethodHead, "/api/v1/recordings/play?camera=driveway&date="+fixtureDate+"&sec=36060", nil))
 	if wHead.Code != http.StatusOK || wHead.Header().Get("X-Sauron-Segment-Start-Sec") != "36000" || wHead.Header().Get("X-Sauron-Seek-Offset-Sec") != "60" {
 		t.Fatalf("HEAD playback failed: %d hdr=%v", wHead.Code, wHead.Header())
 	}
 
-	// Store an HEVC segment in SQLite (with its own distinct file_path!) to verify HEAD ?format=h264 returns zero-offset transcoded headers
+	// Store an HEVC segment in SQLite to verify ?format=h264 returns 415 Unsupported Media Type
 	dayStart, _ := time.ParseInLocation("2006-01-02", fixtureDate, time.Local)
 	hevcSegPath := filepath.Join(dir, "recordings", parts[0], parts[1], parts[2], "driveway", "sub", "12-00-00.mp4")
 	_ = os.MkdirAll(filepath.Dir(hevcSegPath), 0o755)
@@ -386,9 +390,9 @@ func TestEndToEndAPIAndByteRangePlayback(t *testing.T) {
 		Tier:      "sub",
 	})
 	wH264 := httptest.NewRecorder()
-	h.ServeHTTP(wH264, httptest.NewRequest(http.MethodHead, "/api/v1/recordings/play?camera=driveway&date="+fixtureDate+"&sec=43290&format=h264", nil))
-	if wH264.Code != http.StatusOK || wH264.Header().Get("X-Sauron-Transcoded") != "h264" || wH264.Header().Get("X-Sauron-Seek-Offset-Sec") != "0" || wH264.Header().Get("X-Sauron-Play-Start-Sec") != "43290" {
-		t.Fatalf("HEAD ?format=h264 failed: %d hdr=%v", wH264.Code, wH264.Header())
+	h.ServeHTTP(wH264, httptest.NewRequest(http.MethodGet, "/api/v1/recordings/play?camera=driveway&date="+fixtureDate+"&sec=43290&format=h264", nil))
+	if wH264.Code != http.StatusUnsupportedMediaType || wH264.Header().Get("X-Sauron-Codec") != "hevc" || !strings.Contains(wH264.Body.String(), `"unsupportedCodec":true`) {
+		t.Fatalf("expected 415 Unsupported Media Type for HEVC ?format=h264, got %d hdr=%v body=%s", wH264.Code, wH264.Header(), wH264.Body.String())
 	}
 
 	// Ping reports the canonical release alongside the server clock.
@@ -551,9 +555,11 @@ func TestEndToEndAPIAndByteRangePlayback(t *testing.T) {
 	defer mockCam.Close()
 	mcURL, _ := url.Parse(mockCam.URL)
 	mcPort, _ := strconv.Atoi(mcURL.Port())
+	srv.allowLoopbackCameras = true
+	defer func() { srv.allowLoopbackCameras = false }()
 
 	updBody, _ := json.Marshal(map[string]any{
-		"name":             "Main Door",
+		"name":             "Entryway",
 		"ip":               mcURL.Hostname(),
 		"macAddress":       "00:40:7f:de:ad:01",
 		"onvifPort":        mcPort,
@@ -574,14 +580,14 @@ func TestEndToEndAPIAndByteRangePlayback(t *testing.T) {
 		Warning    string   `json:"warning"`
 	}
 	_ = json.Unmarshal(wUpd.Body.Bytes(), &updResp)
-	if updResp.Name != "Main Door" || updResp.MACAddress != "00:40:7F:DE:AD:01" || !updResp.Pushed || len(updResp.Methods) != 2 {
+	if updResp.Name != "Entryway" || updResp.MACAddress != "00:40:7F:DE:AD:01" || !updResp.Pushed || len(updResp.Methods) != 2 {
 		t.Fatalf("unexpected rename+push resp: %+v raw=%s", updResp, wUpd.Body.String())
 	}
 
 	// Unreachable camera push MUST STILL save name in SQLite without failing!
 	wFailPush := httptest.NewRecorder()
-	h.ServeHTTP(wFailPush, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/driveway", strings.NewReader(`{"name":"Backyard Left","ip":"127.0.0.1","onvifPort":1,"pushNameToCamera":true}`)))
-	if wFailPush.Code != http.StatusOK || !strings.Contains(wFailPush.Body.String(), `"pushed":false`) || !strings.Contains(wFailPush.Body.String(), `"Backyard Left"`) {
+	h.ServeHTTP(wFailPush, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/driveway", strings.NewReader(`{"name":"Rear Yard","ip":"127.0.0.1","onvifPort":1,"pushNameToCamera":true}`)))
+	if wFailPush.Code != http.StatusOK || !strings.Contains(wFailPush.Body.String(), `"pushed":false`) || !strings.Contains(wFailPush.Body.String(), `"Rear Yard"`) {
 		t.Fatalf("expected graceful local save with pushed=false on unreachable camera, got %d %s", wFailPush.Code, wFailPush.Body.String())
 	}
 
@@ -626,10 +632,10 @@ func TestCameraLiveHealthStates(t *testing.T) {
 	srv.startedAt = time.Now().Add(-5 * time.Minute)
 
 	// Seed 4 cameras representing every live health dot state
-	_ = srv.store.UpsertCamera(&models.Camera{ID: "cam-green", Name: "Main Door", MainURL: "rtsp://192.168.2.217/main", Recording: models.CameraRecording{Mode: "continuous", StreamTier: "dual"}})
-	_ = srv.store.UpsertCamera(&models.Camera{ID: "cam-amber-off", Name: "Guest Room", MainURL: "rtsp://192.168.2.218/main", Recording: models.CameraRecording{Mode: "off"}})
-	_ = srv.store.UpsertCamera(&models.Camera{ID: "cam-amber-rec", Name: "Patio", MainURL: "rtsp://192.168.2.219/main", Recording: models.CameraRecording{Mode: "continuous", StreamTier: "main"}})
-	_ = srv.store.UpsertCamera(&models.Camera{ID: "cam-red", Name: "Barn", MainURL: "rtsp://192.168.2.220/main", Recording: models.CameraRecording{Mode: "continuous", StreamTier: "main"}})
+	_ = srv.store.UpsertCamera(&models.Camera{ID: "cam-green", Name: "Entryway", MainURL: "rtsp://192.168.50.17/main", Recording: models.CameraRecording{Mode: "continuous", StreamTier: "dual"}})
+	_ = srv.store.UpsertCamera(&models.Camera{ID: "cam-amber-off", Name: "Study", MainURL: "rtsp://192.168.50.18/main", Recording: models.CameraRecording{Mode: "off"}})
+	_ = srv.store.UpsertCamera(&models.Camera{ID: "cam-amber-rec", Name: "Patio", MainURL: "rtsp://192.168.50.19/main", Recording: models.CameraRecording{Mode: "continuous", StreamTier: "main"}})
+	_ = srv.store.UpsertCamera(&models.Camera{ID: "cam-red", Name: "Barn", MainURL: "rtsp://192.168.50.20/main", Recording: models.CameraRecording{Mode: "continuous", StreamTier: "main"}})
 
 	// Inject deterministic recorder worker states covering all 3 health dot colors (Green / Amber / Red)
 	srv.rec.SetWorkerStateForTest("cam-green", "main", 0)
@@ -664,59 +670,59 @@ func TestCameraLiveHealthStates(t *testing.T) {
 	}
 
 	// Verify POST /api/v1/cameras injects username:password@ into RTSP URLs, normalizes onvifPort=554->80, and defaults streamTier=dual
-	addBody := `{"name":"Front Left","ip":"192.168.2.211","onvifPort":554,"username":"admin","password":"TestPass1","mainUrl":"rtsp://192.168.2.211:554/cam/realmonitor?channel=1&subtype=0","subUrl":"rtsp://192.168.2.211:554/cam/realmonitor?channel=1&subtype=1"}`
+	addBody := `{"name":"North Gate","ip":"192.168.50.11","onvifPort":554,"username":"admin","password":"TestPass1","mainUrl":"rtsp://192.168.50.11:554/cam/realmonitor?channel=1&subtype=0","subUrl":"rtsp://192.168.50.11:554/cam/realmonitor?channel=1&subtype=1"}`
 	wAdd := httptest.NewRecorder()
 	h.ServeHTTP(wAdd, httptest.NewRequest(http.MethodPost, "/api/v1/cameras", strings.NewReader(addBody)))
 	if wAdd.Code != http.StatusCreated {
 		t.Fatalf("POST /api/v1/cameras failed: %d %s", wAdd.Code, wAdd.Body.String())
 	}
-	savedFL, _ := srv.store.GetCamera("front-left")
+	savedFL, _ := srv.store.GetCamera("north-gate")
 	if savedFL == nil || savedFL.OnvifPort != 80 || savedFL.Recording.StreamTier != "dual" ||
-		!strings.Contains(savedFL.MainURL, "admin:TestPass1@192.168.2.211") ||
-		!strings.Contains(savedFL.SubURL, "admin:TestPass1@192.168.2.211") {
+		!strings.Contains(savedFL.MainURL, "admin:TestPass1@192.168.50.11") ||
+		!strings.Contains(savedFL.SubURL, "admin:TestPass1@192.168.50.11") {
 		t.Fatalf("expected creds injected, onvifPort=80, streamTier=dual; got %+v", savedFL)
 	}
 
 	// Verify PUT /api/v1/cameras/{id} credential update rewrites embedded RTSP creds AND rename without password preserves password!
 	wCred := httptest.NewRecorder()
-	h.ServeHTTP(wCred, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/front-left", strings.NewReader(`{"username":"viewer2","password":"NewSecret99"}`)))
+	h.ServeHTTP(wCred, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/north-gate", strings.NewReader(`{"username":"viewer2","password":"NewSecret99"}`)))
 	if wCred.Code != http.StatusOK {
 		t.Fatalf("PUT credentials failed: %d %s", wCred.Code, wCred.Body.String())
 	}
-	afterCred, _ := srv.store.GetCamera("front-left")
+	afterCred, _ := srv.store.GetCamera("north-gate")
 	if afterCred == nil || afterCred.Username != "viewer2" || afterCred.Password != "NewSecret99" ||
-		!strings.Contains(afterCred.MainURL, "viewer2:NewSecret99@192.168.2.211") ||
-		!strings.Contains(afterCred.SubURL, "viewer2:NewSecret99@192.168.2.211") {
+		!strings.Contains(afterCred.MainURL, "viewer2:NewSecret99@192.168.50.11") ||
+		!strings.Contains(afterCred.SubURL, "viewer2:NewSecret99@192.168.50.11") {
 		t.Fatalf("expected embedded RTSP creds rewritten, got %+v", afterCred)
 	}
 	// Rename without password MUST preserve existing password!
 	wRen := httptest.NewRecorder()
-	h.ServeHTTP(wRen, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/front-left", strings.NewReader(`{"name":"Front Left Porch"}`)))
+	h.ServeHTTP(wRen, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/north-gate", strings.NewReader(`{"name":"North Gate Porch"}`)))
 	if wRen.Code != http.StatusOK {
 		t.Fatalf("PUT rename failed: %d %s", wRen.Code, wRen.Body.String())
 	}
-	afterRen, _ := srv.store.GetCamera("front-left")
-	if afterRen == nil || afterRen.Name != "Front Left Porch" || afterRen.Password != "NewSecret99" || afterRen.GridFit != "stretch" {
+	afterRen, _ := srv.store.GetCamera("north-gate")
+	if afterRen == nil || afterRen.Name != "North Gate Porch" || afterRen.Password != "NewSecret99" || afterRen.GridFit != "stretch" {
 		t.Fatalf("expected rename to preserve password and default gridFit=stretch, got %+v", afterRen)
 	}
 
 	// Verify per-camera gridFit ("stretch" | "fit" | "crop") partial update preserves password & streams and rejects invalid values
 	wGFBad := httptest.NewRecorder()
-	h.ServeHTTP(wGFBad, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/front-left", strings.NewReader(`{"gridFit":"zoom"}`)))
+	h.ServeHTTP(wGFBad, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/north-gate", strings.NewReader(`{"gridFit":"zoom"}`)))
 	if wGFBad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid gridFit, got %d %s", wGFBad.Code, wGFBad.Body.String())
 	}
 	wGF := httptest.NewRecorder()
-	h.ServeHTTP(wGF, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/front-left", strings.NewReader(`{"gridFit":"fit"}`)))
+	h.ServeHTTP(wGF, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/north-gate", strings.NewReader(`{"gridFit":"fit"}`)))
 	if wGF.Code != http.StatusOK || !strings.Contains(wGF.Body.String(), `"gridFit":"fit"`) {
 		t.Fatalf("PUT gridFit=fit failed: %d %s", wGF.Code, wGF.Body.String())
 	}
 	wGFCrop := httptest.NewRecorder()
-	h.ServeHTTP(wGFCrop, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/front-left", strings.NewReader(`{"gridFit":"crop"}`)))
+	h.ServeHTTP(wGFCrop, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/north-gate", strings.NewReader(`{"gridFit":"crop"}`)))
 	if wGFCrop.Code != http.StatusOK || !strings.Contains(wGFCrop.Body.String(), `"gridFit":"crop"`) {
 		t.Fatalf("PUT gridFit=crop failed: %d %s", wGFCrop.Code, wGFCrop.Body.String())
 	}
-	afterGF, _ := srv.store.GetCamera("front-left")
+	afterGF, _ := srv.store.GetCamera("north-gate")
 	if afterGF == nil || afterGF.GridFit != "crop" || afterGF.Password != "NewSecret99" {
 		t.Fatalf("expected gridFit=crop with password preserved, got %+v", afterGF)
 	}
@@ -728,17 +734,17 @@ func TestCameraLiveHealthStates(t *testing.T) {
 		stMS := evDayStart.Add(time.Duration(i*60) * time.Second).UnixMilli()
 		_ = srv.store.InsertEvent(&models.Event{
 			ID:          "evt-bulk-" + strconv.Itoa(i),
-			CameraID:    "front-left",
+			CameraID:    "north-gate",
 			DateISO:     evDate,
 			StartMS:     stMS,
 			EndMS:       stMS + 3000,
 			DurationSec: 3,
 			Category:    "motion",
-			Title:       "Motion on Front Left",
+			Title:       "Motion on North Gate",
 		})
 	}
 	wBulk := httptest.NewRecorder()
-	h.ServeHTTP(wBulk, httptest.NewRequest(http.MethodGet, "/api/v1/timeline?date="+evDate+"&cameras=front-left&compact=1", nil))
+	h.ServeHTTP(wBulk, httptest.NewRequest(http.MethodGet, "/api/v1/timeline?date="+evDate+"&cameras=north-gate&compact=1", nil))
 	if wBulk.Code != http.StatusOK {
 		t.Fatalf("bulk timeline failed: %d %s", wBulk.Code, wBulk.Body.String())
 	}
@@ -770,7 +776,7 @@ func TestLayoutPrefsSyncAndCaps(t *testing.T) {
 		_ = srv.store.UpsertCamera(&models.Camera{
 			ID:      id,
 			Name:    "Cam " + strconv.Itoa(i),
-			MainURL: "rtsp://192.168.2.20" + strconv.Itoa(i) + "/main",
+			MainURL: "rtsp://192.168.50.1" + strconv.Itoa(i) + "/main",
 		})
 	}
 
@@ -824,18 +830,22 @@ func TestSecurityPerfAndNewContracts(t *testing.T) {
 	}
 	srv, h, _ := setupTestServer(t, hw)
 
-	// 1. Block RCE/SSRF schemes on POST /api/v1/cameras & /cameras/test-stream
+	// 1. Block RCE/SSRF schemes, camera IP SSRF, and snapshotUrl SSRF
 	for _, bad := range []string{
 		`{"name":"Evil","mainUrl":"exec:id"}`,
 		`{"name":"Evil2","mainUrl":"file:///etc/passwd"}`,
 		`{"name":"Evil3","mainUrl":"http://127.0.0.1:1984/api/config"}`,
 		`{"name":"Evil4","mainUrl":"http://localhost.:1984/api/config"}`,
 		`{"name":"Evil5","mainUrl":"http://foo.localhost:1984/api/config"}`,
+		`{"name":"Evil6","mainUrl":"http://2130706433:1984/api/config"}`,
+		`{"name":"EvilIP1","ip":"127.0.0.1","mainUrl":"rtsp://192.168.50.10/main"}`,
+		`{"name":"EvilIP2","ip":"169.254.169.254","mainUrl":"rtsp://192.168.50.10/main"}`,
+		`{"name":"EvilSnap","snapshotUrl":"http://127.0.0.1:1984/api/config","mainUrl":"rtsp://192.168.50.10/main"}`,
 	} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/cameras", strings.NewReader(bad)))
 		if w.Code != http.StatusBadRequest {
-			t.Fatalf("expected 400 rejecting dangerous mainUrl %s, got %d %s", bad, w.Code, w.Body.String())
+			t.Fatalf("expected 400 rejecting dangerous payload %s, got %d %s", bad, w.Code, w.Body.String())
 		}
 	}
 	wSSRF := httptest.NewRecorder()
@@ -844,13 +854,15 @@ func TestSecurityPerfAndNewContracts(t *testing.T) {
 		t.Fatalf("expected 400 rejecting file:// in test-stream, got %d", wSSRF.Code)
 	}
 
-	// 2. Dynamic CORS rejects untrusted public Origin on mutations & preflight, allows file:// and LAN
-	reqEvil := httptest.NewRequest(http.MethodPost, "/api/v1/cameras", strings.NewReader(`{"name":"X","mainUrl":"rtsp://192.168.1.90/main"}`))
-	reqEvil.Header.Set("Origin", "https://evil.example.com")
-	wEvil := httptest.NewRecorder()
-	h.ServeHTTP(wEvil, reqEvil)
-	if wEvil.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for public cross-origin mutation, got %d", wEvil.Code)
+	// 2. Dynamic CORS rejects untrusted public, null, and arbitrary file:/// origins on mutations, allows exact file:// and LAN
+	for _, badOrig := range []string{"https://evil.example.com", "null", "file:///tmp/evil.html"} {
+		reqEvil := httptest.NewRequest(http.MethodPost, "/api/v1/cameras", strings.NewReader(`{"name":"X","mainUrl":"rtsp://192.168.1.90/main"}`))
+		reqEvil.Header.Set("Origin", badOrig)
+		wEvil := httptest.NewRecorder()
+		h.ServeHTTP(wEvil, reqEvil)
+		if wEvil.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for untrusted Origin %q on mutation, got %d", badOrig, wEvil.Code)
+		}
 	}
 	reqSame := httptest.NewRequest(http.MethodPut, "/api/v1/cameras/bulk", strings.NewReader(`{"gridFit":"stretch"}`))
 	reqSame.Host = "nvr.local:8090"
@@ -870,7 +882,7 @@ func TestSecurityPerfAndNewContracts(t *testing.T) {
 
 	// 3. Camera password redaction in GET /api/v1/cameras + preservation on PUT echoing redacted URL
 	wAdd := httptest.NewRecorder()
-	h.ServeHTTP(wAdd, httptest.NewRequest(http.MethodPost, "/api/v1/cameras", strings.NewReader(`{"id":"porch","name":"Porch","username":"admin","password":"TopSecret99","mainUrl":"rtsp://192.168.2.50:554/main","subUrl":"rtsp://192.168.2.50:554/sub"}`)))
+	h.ServeHTTP(wAdd, httptest.NewRequest(http.MethodPost, "/api/v1/cameras", strings.NewReader(`{"id":"porch","name":"Porch","username":"admin","password":"TopSecret99","mainUrl":"rtsp://192.168.50.50:554/main","subUrl":"rtsp://192.168.50.50:554/sub"}`)))
 	if wAdd.Code != http.StatusCreated {
 		t.Fatalf("add cam failed: %d %s", wAdd.Code, wAdd.Body.String())
 	}
@@ -884,7 +896,7 @@ func TestSecurityPerfAndNewContracts(t *testing.T) {
 	}
 	// Echoing redacted URL on rename MUST NOT clobber stored DB credentials!
 	wPutRed := httptest.NewRecorder()
-	h.ServeHTTP(wPutRed, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/porch", strings.NewReader(`{"name":"Front Porch","mainUrl":"rtsp://admin:***@192.168.2.50:554/main"}`)))
+	h.ServeHTTP(wPutRed, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/porch", strings.NewReader(`{"name":"Front Porch","mainUrl":"rtsp://admin:***@192.168.50.50:554/main"}`)))
 	if wPutRed.Code != http.StatusOK {
 		t.Fatalf("PUT rename w/ redacted URL failed: %d %s", wPutRed.Code, wPutRed.Body.String())
 	}
@@ -974,7 +986,26 @@ func TestSecurityPerfAndNewContracts(t *testing.T) {
 			if w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), `"system":`) || !strings.Contains(w.Body.String(), `"viewers":`) || !strings.Contains(w.Body.String(), `"caches":`) || !strings.Contains(w.Body.String(), `"routes":`) {
 				t.Fatalf("unexpected system metrics payload/headers: cc=%q body=%s", w.Header().Get("Cache-Control"), w.Body.String())
 			}
+			var mResp struct {
+				Routes []struct {
+					Route string `json:"route"`
+					Count uint64 `json:"count"`
+				} `json:"routes"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &mResp); err != nil || len(mResp.Routes) == 0 || mResp.Routes[0].Count == 0 {
+				t.Fatalf("expected non-zero route request counts in /api/v1/system/metrics, got %+v err=%v", mResp.Routes, err)
+			}
 		}
+	}
+	// 4b. Media containment must NEVER allow serving SQLite DB files under DataDir!
+	if _, ok := srv.containedMediaPath(srv.cfg.DBPath); ok {
+		t.Fatalf("CRITICAL: containedMediaPath permitted access to SQLite DB path %s", srv.cfg.DBPath)
+	}
+	// 4c. Static HTML must emit Content-Security-Policy header
+	wHTML := httptest.NewRecorder()
+	h.ServeHTTP(wHTML, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(wHTML.Header().Get("Content-Security-Policy"), "script-src 'self'") {
+		t.Fatalf("expected CSP header on HTML response, got %q", wHTML.Header().Get("Content-Security-Policy"))
 	}
 	wBulk := httptest.NewRecorder()
 	h.ServeHTTP(wBulk, httptest.NewRequest(http.MethodPut, "/api/v1/cameras/bulk", strings.NewReader(`{"gridFit":"fit"}`)))

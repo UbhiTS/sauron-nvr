@@ -954,7 +954,6 @@ a { color: inherit; text-decoration: none; }
 .search-filters-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .chip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .chip { height: 30px; padding: 0 11px; border-radius: var(--v-r-ctrl); display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 560; background: var(--v-tonal-btn); color: var(--v-text-2); transition: background 0.14s ease, color 0.14s ease; }
-.chip.sm { height: 27px; font-size: 11.5px; padding: 0 10px; }
 .chip:hover { background: var(--v-tonal-btn-hover); color: var(--v-text); }
 .chip.active { background: var(--v-tonal-active); color: var(--v-primary); }
 .chip-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }

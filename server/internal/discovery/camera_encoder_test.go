@@ -39,7 +39,7 @@ table.Encode[0].MainFormat[0].Video.Quality=6
 		t.Fatalf("unexpected 4K caps: %+v", got)
 	}
 
-	// Portrait mode (Main Door Rotate90=2): must cap rotated height <= 2160px (LG M16P UHD scaler ceiling),
+	// Portrait mode (Rotate90=2): must cap rotated height <= 2160px (UHD TV scaler ceiling),
 	// filtering out both 4K (3840) and 2688 (>2160) so 1080x1920 is offered first!
 	capsPort := `
 caps[0].MainFormat[0].Video.BitRateOptions=1024,8704
@@ -123,7 +123,7 @@ func TestPushCameraEncoderConfig_DahuaCGIAndPortraitConversion(t *testing.T) {
 
 	u, _ := url.Parse(srv.URL)
 	port, _ := strconv.Atoi(u.Port())
-	cam := &models.Camera{ID: "main-door", IP: u.Hostname(), OnvifPort: port}
+	cam := &models.Camera{ID: "entryway", IP: u.Hostname(), OnvifPort: port}
 	res := PushCameraEncoderConfig(context.Background(), cam, models.CameraRecording{
 		Resolution:     "1520x2688",
 		Codec:          "H.265",
